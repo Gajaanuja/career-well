@@ -169,19 +169,26 @@ with st.sidebar:
         job_agent.save_app_settings(settings)
 
     profile = {**screening.DEFAULT_PROFILE, **settings.get("screening_profile", {})}
+    for _k in ("gender", "veteran_status", "has_security_clearance", "clearance_eligible", "languages",
+               "university", "other_universities", "field_of_study", "over_18"):
+        profile.setdefault(_k, "")  # older settings (or an older screening.py still loaded) may lack these
     blanks = [k for k in ("work_authorized", "needs_sponsorship", "willing_to_relocate", "salary_expectation",
                           "notice_period") if not profile.get(k)]
     with st.expander("📝 Screening answers" + (f" — {len(blanks)} to fill in" if blanks else " ✓")):
         st.caption("Used for questions only you can answer. Leave blank = the agent leaves that question for you.")
         yn = ["", "Yes", "No"]
+
+        def _yn_index(v) -> int:
+            v = str(v or "").strip().capitalize()
+            return yn.index(v) if v in yn else 0
         with st.form("screening_form"):
             new = dict(profile)
             new["work_authorized"] = st.selectbox(
-                "Already allowed to work in the job's country without a visa?", yn, yn.index(profile["work_authorized"]))
+                "Already allowed to work in the job's country without a visa?", yn, _yn_index(profile.get("work_authorized", "")))
             new["needs_sponsorship"] = st.selectbox(
-                "Need visa sponsorship (now or in future)?", yn, yn.index(profile["needs_sponsorship"]))
+                "Need visa sponsorship (now or in future)?", yn, _yn_index(profile.get("needs_sponsorship", "")))
             new["willing_to_relocate"] = st.selectbox(
-                "Willing to relocate?", yn, yn.index(profile["willing_to_relocate"]))
+                "Willing to relocate?", yn, _yn_index(profile.get("willing_to_relocate", "")))
             new["salary_expectation"] = st.text_input("Salary expectation (text)", profile["salary_expectation"],
                                                       placeholder="e.g. USD 70,000 per year")
             c1, c2 = st.columns(2)
@@ -201,12 +208,12 @@ with st.sidebar:
             new["languages"] = st.text_input("Languages (comma separated)", profile["languages"],
                                              placeholder="e.g. English, Tamil")
             new["how_heard"] = st.text_input("How you found the job", profile["how_heard"])
-            new["over_18"] = st.selectbox("Over 18?", yn, yn.index(profile["over_18"]))
+            new["over_18"] = st.selectbox("Over 18?", yn, _yn_index(profile.get("over_18", "")))
             c5, c6 = st.columns(2)
             new["has_security_clearance"] = c5.selectbox(
-                "Hold an active security clearance?", yn, yn.index(profile["has_security_clearance"]))
+                "Hold an active security clearance?", yn, _yn_index(profile.get("has_security_clearance", "")))
             new["clearance_eligible"] = c6.selectbox(
-                "Eligible to get one?", yn, yn.index(profile["clearance_eligible"]),
+                "Eligible to get one?", yn, _yn_index(profile.get("clearance_eligible", "")),
                 help="US government clearances usually require US citizenship.")
             genders = ["", "Female", "Male", "Non-binary"]
             c7, c8 = st.columns(2)
