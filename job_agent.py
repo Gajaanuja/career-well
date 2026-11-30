@@ -723,6 +723,169 @@ def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool =
     doc.save(output_filename)
     return os.path.abspath(output_filename)
 
+# --- Cover letters -------------------------------------------------------
+LAST_COVER_SOURCE = None
+PLACEHOLDER = re.compile(r"\[[^\]]{2,40}\]|\{[a-z_ ]+\}|<[A-Za-z ]+>|lorem ipsum|insert ", re.I)
+
+
+def cover_letter_path_for(cv_path: str) -> str:
+    """CV_Acme_Engineer.docx -> CoverLetter_Acme_Engineer.docx (same folder)."""
+    folder, name = os.path.split(cv_path or "")
+    return os.path.join(folder, "CoverLetter_" + (name[3:] if name.startswith("CV_") else name))
+
+
+def read_cover_letter(path: str) -> str:
+    try:
+        return "\n\n".join(p.text for p in Document(path).paragraphs if p.text.strip())
+    except Exception:
+        return ""
+
+
+def _gemini_json(prompt: str) -> tuple[dict, str] | None:
+    """One JSON answer from the first Gemini model that responds within the time budget."""
+    client = _get_client()
+    deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+    for model in GEMINI_MODELS:
+        if _model_cooldown.get(model, 0) > time.time():
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining < 3:
+            break
+        try:
+            resp = _call_with_deadline(
+                lambda: client.models.generate_content(model=model, contents=prompt,
+                                                       config={"response_mime_type": "application/json"}),
+                min(remaining, GEMINI_TIMEOUT_SECONDS))
+            return json.loads((resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()), model
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if code == 429:
+                _model_cooldown[model] = time.time() + 3600
+            elif code == 404:
+                _model_cooldown[model] = time.time() + 24 * 3600
+            elif code in (500, 503, 504) or isinstance(e, TimeoutError):
+                _model_cooldown[model] = time.time() + 180
+            print(f"  [Gemini] {model} (cover letter) failed: {code or type(e).__name__}")
+    return None
+
+
+def _offline_cover_letter(job_title: str, company: str) -> list[str]:
+    fill = lambda s: (s or "").replace("{title}", job_title).replace("{company}", company)
+    first = (f"I am writing to apply for the {job_title} position at {company}. "
+             + fill(STORY.get("summary_intro", "")).strip())
+    paras = [first.strip()]
+    if STORY.get("about_me_answer"):
+        paras.append(fill(STORY["about_me_answer"]))
+    if STORY.get("why_us_answer"):
+        paras.append(fill(STORY["why_us_answer"]))
+    paras.append(f"I would welcome the opportunity to discuss how I can contribute to {company}. "
+                 "Thank you for your time and consideration.")
+    return [p for p in paras if p.strip()]
+
+
+def write_cover_letter(job_title: str, company: str, job_description: str, use_ai: bool = True,
+                       output_dir: str = ".", cv_path: str | None = None) -> str:
+    """Writes a tailored cover letter (.docx) from your CV and the job. Gemini when available,
+    otherwise a template from profile.json "story". Returns the file path. Never raises on API errors."""
+    global LAST_COVER_SOURCE
+    ensure_base_cv_exists()
+    cv_text = _base_cv_text()
+    description = "" if str(job_description).strip().lower() == "nan" else str(job_description or "")
+    name = CANDIDATE_PROFILE.get("full_name") or "the candidate"
+    paragraphs, LAST_COVER_SOURCE = None, "offline"
+    if use_ai and gemini_available():
+        prompt = f"""Write a cover letter for {name} applying for "{job_title}" at {company}.
+Rules:
+- 3 or 4 paragraphs, 220-320 words in total, first person, confident but not boastful.
+- Use ONLY facts from the CV below: real roles, projects, tools and results. Never invent employers,
+  certifications, numbers or years of experience.
+- Paragraph 1: the role and the strongest reason they fit. Paragraph 2-3: 2-3 concrete CV examples tied to
+  this job's requirements. Last paragraph: why {company} specifically, and a short close.
+- No greeting line, no sign-off, no placeholders like [Company], no clichés ("I am writing to express").
+Return ONLY JSON: {{"paragraphs": ["...", "..."]}}
+
+JOB DESCRIPTION: {description[:3500]}
+CV: {cv_text[:5000]}
+"""
+        got = _gemini_json(prompt)
+        if got:
+            data, model = got
+            paras = [str(p).strip() for p in (data.get("paragraphs") if isinstance(data, dict) else data) or []
+                     if str(p).strip()]
+            if 2 <= len(paras) <= 6 and not any(PLACEHOLDER.search(p) for p in paras):
+                paragraphs, LAST_COVER_SOURCE = paras, model
+    if paragraphs is None:
+        paragraphs = _offline_cover_letter(job_title, company)
+
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name, style.font.size = "Calibri", Pt(11)
+    head = doc.add_paragraph()
+    run = head.add_run(CANDIDATE_PROFILE.get("full_name", ""))
+    run.bold, run.font.size = True, Pt(14)
+    contact = CANDIDATE_PROFILE.get("cv_contact_line") or " | ".join(
+        v for v in (CANDIDATE_PROFILE.get(k) for k in ("email", "phone", "location", "linkedin")) if v)
+    if contact:
+        doc.add_paragraph(contact)
+    doc.add_paragraph(time.strftime("%d %B %Y").lstrip("0"))
+    doc.add_paragraph(f"Dear Hiring Team at {company},")
+    for p in paragraphs:
+        doc.add_paragraph(p)
+    doc.add_paragraph("Sincerely,")
+    doc.add_paragraph(CANDIDATE_PROFILE.get("full_name", ""))
+
+    if cv_path:
+        path = cover_letter_path_for(cv_path)
+    else:
+        safe = lambda s: "".join(c if c.isalnum() else "_" for c in s)[:25]
+        path = os.path.join(output_dir, f"CoverLetter_{safe(company)}_{safe(job_title)}.docx")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    doc.save(path)
+    print(f"  [Cover letter] {path} (via {LAST_COVER_SOURCE})")
+    return path
+
+
+COVER_TEXT_HINT = re.compile(r"cover letter|anything else you('d| would)? (like|want) to share|motivation letter", re.I)
+
+
+def _attach_cover_letter(context, cover_path: str) -> bool:
+    """Uploads the cover letter to a cover-letter file field, or pastes it into a cover-letter text box."""
+    if not cover_path or not os.path.exists(cover_path):
+        return False
+    files = context.locator("input[type='file']")
+    for i in range(files.count()):
+        el = files.nth(i)
+        hint = " ".join([el.get_attribute("name") or "", el.get_attribute("id") or "",
+                         el.get_attribute("aria-label") or ""]).lower()
+        if "cover" in hint:
+            try:
+                if el.evaluate("e => e.files && e.files.length > 0"):
+                    return True
+                el.set_input_files(cover_path)
+                print("  [Cover letter] Uploaded.")
+                return True
+            except Exception:
+                break
+    text = read_cover_letter(cover_path)
+    for el in context.locator("textarea:visible").all():
+        try:
+            info = el.evaluate("""e => {
+                const lab = (e.labels && e.labels[0] ? e.labels[0].innerText : '') + ' ' +
+                            (e.getAttribute('aria-label') || '') + ' ' + (e.placeholder || '') + ' ' +
+                            (e.name || '') + ' ' + (e.id || '');
+                const box = e.closest('li, .application-question, [class*=field], fieldset');
+                const own = box && box.querySelectorAll('textarea').length === 1;  // the block is just this box
+                return {hint: lab + ' ' + (own ? box.innerText.slice(0, 300) : ''), value: e.value};
+            }""")
+        except Exception:
+            continue
+        if COVER_TEXT_HINT.search(info["hint"]) and not info["value"].strip():
+            el.fill(text)
+            print("  [Cover letter] Pasted into the cover letter box.")
+            return True
+    return False
+
+
 def _upload_cv(context, cv_path: str) -> bool:
     """Uploads the CV to the most likely resume field (works for hidden inputs too). Skips if already attached."""
     file_inputs = context.locator("input[type='file']")
@@ -893,7 +1056,10 @@ def open_in_default_browser(job_url: str, cv_path: str | None = None):
 def _safe_fill(context, cv_path: str) -> tuple[bool, int]:
     """Fill one page/frame; ignore frames that detach or close mid-way (ads, cookie banners, redirects)."""
     try:
-        return _fill_matching_inputs(context, cv_path)
+        cv, count = _fill_matching_inputs(context, cv_path)
+        if _attach_cover_letter(context, cover_letter_path_for(cv_path)):
+            count += 1
+        return cv, count
     except Exception as e:
         print(f"  [Autofill] Skipped a frame: {str(e).splitlines()[0][:120]}")
         return False, 0

@@ -19,6 +19,7 @@ seen_jobs.json
 learned_answers.json
 base_cv.docx
 CV_*.docx
+CoverLetter_*.docx
 previews/
 
 # --- Logs ---

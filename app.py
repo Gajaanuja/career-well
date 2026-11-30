@@ -239,6 +239,16 @@ with st.sidebar:
         settings["answer_questions"] = answer_questions
         job_agent.save_app_settings(settings)
 
+    write_cover = st.toggle(
+        "Write a cover letter for each job",
+        value=settings.get("cover_letter", True),
+        help="AI writes a cover letter from your CV and the job description (or a template from profile.json "
+             "when AI is off). It's uploaded to cover-letter fields, or pasted into cover-letter boxes.",
+    )
+    if write_cover != settings.get("cover_letter", True):
+        settings["cover_letter"] = write_cover
+        job_agent.save_app_settings(settings)
+
     profile = {**screening.DEFAULT_PROFILE, **settings.get("screening_profile", {})}
     profile["salary_currency"] = profile.get("salary_currency") or "USD"
     for _k in ("gender", "veteran_status", "race", "hispanic_latino", "has_security_clearance", "clearance_eligible", "languages",
@@ -406,10 +416,35 @@ def remove_from_queue(job: dict):
     job_agent.save_pending_jobs(updated_pending)
 
 
+def make_cover_letter(job: dict, cv_path: str) -> str | None:
+    if not write_cover:
+        return None
+    with st.spinner("Writing your cover letter..."):
+        path = job_agent.write_cover_letter(job["title"], job["company"], job.get("description", ""),
+                                            use_ai=use_ai, cv_path=cv_path)
+    if use_ai and job_agent.LAST_COVER_SOURCE == "offline":
+        st.warning("Gemini is busy or unavailable — the cover letter uses your template from profile.json.")
+    return path
+
+
+def show_cover_letter(path: str, key: str, expanded: bool = False):
+    with st.expander(f"✉️ Cover letter — via {job_agent.LAST_COVER_SOURCE or 'saved file'}", expanded=expanded):
+        st.caption(f"`{os.path.abspath(path)}`")
+        st.markdown(job_agent.read_cover_letter(path).replace("\n\n", "\n\n"))
+        with open(path, "rb") as f:
+            st.download_button("⬇️ Download cover letter (.docx)", f.read(), file_name=os.path.basename(path),
+                               key=f"dl_cover_{key}")
+
+
 def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
     if tailored_path is None:
         tailored_path = make_cv(job["title"], job["company"], job.get("description", ""))
     st.success(f"Tailored CV ready: `{tailored_path}`")
+    cover_path = job_agent.cover_letter_path_for(tailored_path)
+    if write_cover and not os.path.exists(cover_path):
+        cover_path = make_cover_letter(job, tailored_path)
+    if cover_path and os.path.exists(cover_path):
+        show_cover_letter(cover_path, f"apply_{idx}")
     remove_from_queue(job)
     url = job.get("apply_url") or job["job_url"]
 
@@ -469,8 +504,12 @@ if st.session_state.get("show_demo") or not preview_confirmed:
         st.caption(demo["description"])
         if st.button("Generate demo CV", type="primary", key="gen_demo"):
             st.session_state["demo_path"] = make_cv(demo["title"], demo["company"], demo["description"], PREVIEW_DIR)
+            make_cover_letter(demo, st.session_state["demo_path"])
         if st.session_state.get("demo_path") and os.path.exists(st.session_state["demo_path"]):
             show_cv(st.session_state["demo_path"], "demo")
+            demo_cover = job_agent.cover_letter_path_for(st.session_state["demo_path"])
+            if os.path.exists(demo_cover):
+                show_cover_letter(demo_cover, "demo", expanded=True)
             if st.button("Close preview", key="close_demo"):
                 st.session_state["show_demo"] = False
                 st.session_state.pop("demo_path", None)
@@ -592,6 +631,7 @@ with tab_new:
                     st.session_state["preview_job"] = job["job_url"]
                     st.session_state["preview_path"] = make_cv(
                         job["title"], job["company"], job.get("description", ""))
+                    make_cover_letter(job, st.session_state["preview_path"])
                     previewing = True
                 else:
                     apply_to_job(job, idx)
@@ -599,6 +639,9 @@ with tab_new:
             if previewing and st.session_state.get("preview_path") and os.path.exists(st.session_state["preview_path"]):
                 st.markdown("### Review your tailored CV")
                 show_cv(st.session_state["preview_path"], f"job_{idx}")
+                preview_cover = job_agent.cover_letter_path_for(st.session_state["preview_path"])
+                if os.path.exists(preview_cover):
+                    show_cover_letter(preview_cover, f"preview_{idx}", expanded=True)
                 ok_col, cancel_col = st.columns(2)
                 looks_good = ok_col.button("👍 Looks good — apply", key=f"confirm_{idx}",
                                            type="primary", width="stretch")
