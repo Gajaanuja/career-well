@@ -169,6 +169,7 @@ with st.sidebar:
         job_agent.save_app_settings(settings)
 
     profile = {**screening.DEFAULT_PROFILE, **settings.get("screening_profile", {})}
+    profile["salary_currency"] = profile.get("salary_currency") or "USD"
     for _k in ("gender", "veteran_status", "race", "hispanic_latino", "has_security_clearance", "clearance_eligible", "languages",
                "university", "other_universities", "field_of_study", "over_18"):
         profile.setdefault(_k, "")  # older settings (or an older screening.py still loaded) may lack these
@@ -191,9 +192,13 @@ with st.sidebar:
                 "Willing to relocate?", yn, _yn_index(profile.get("willing_to_relocate", "")))
             new["salary_expectation"] = st.text_input("Salary expectation (text)", profile["salary_expectation"],
                                                       placeholder="e.g. USD 70,000 per year")
-            c1, c2 = st.columns(2)
+            c1, c2, c0 = st.columns([2, 2, 1.4])
             new["salary_min"] = c1.text_input("Salary min (number)", profile["salary_min"], placeholder="65000")
             new["salary_max"] = c2.text_input("Salary max (number)", profile["salary_max"], placeholder="80000")
+            new["salary_currency"] = c0.text_input(
+                "Currency", profile.get("salary_currency") or "USD", max_chars=3,
+                help="Yearly amounts above are in this currency. On forms for other countries (or questions "
+                     "asking for GBP/EUR/...), they're converted at today's rate and rounded.").upper().strip() or "USD"
             new["notice_period"] = st.text_input("Notice period / earliest start", profile["notice_period"],
                                                  placeholder="e.g. 1 month")
             new["years_experience"] = st.text_input("Years of professional experience", profile["years_experience"])

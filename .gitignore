@@ -15,6 +15,7 @@ pending_jobs.json
 pending_jobs.backup.json
 seen_jobs.json
 .source_cache.json
+.rates_cache.json
 base_cv.docx
 CV_*.docx
 previews/

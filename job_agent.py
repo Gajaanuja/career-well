@@ -26,6 +26,7 @@ _load_env_file()
 
 import job_sources
 import screening
+import salary
 from docx import Document
 from docx.shared import Pt
 from playwright.sync_api import sync_playwright
@@ -1178,11 +1179,20 @@ def _answer_pass(frame, job: dict, profile: dict, use_ai: bool, done_labels: set
             tries = [p["university"]] + [u.strip() for u in p["other_universities"].split(",") if u.strip()]
             answer = next((u for u in tries if screening.pick_option(q["options"], u)), None) \
                 or next((o for o in q["options"] if re.search(r"other|not listed", o, re.I)), None)
+        salary_note = ""
+        if topic == "salary" and answer:
+            home = (profile or {}).get("salary_currency") or "USD"
+            if q["options"]:  # salary-range dropdown: pick the band your expectation falls in
+                answer = salary.pick_band(q["options"], answer, q["label"], job or {}, home) or answer
+            else:
+                answer, salary_note = salary.localise(answer, q["label"], job or {}, home,
+                                                      numeric=q.get("type") == "number")
         if topic == "race" and q["options"]:
             answer = screening.pick_race(q["options"], answer, (profile or {}).get("country", ""))
         if topic:
             if answer and screening.apply_answer(frame, q, answer):
-                records.append({"question": q["label"][:150], "answer": answer, "source": f"your profile ({topic})"})
+                records.append({"question": q["label"][:150], "answer": answer,
+                                "source": f"your profile ({topic}{', ' + salary_note if salary_note else ''})"})
             elif q["required"]:
                 records.append({"question": q["label"][:150], "answer": "", "source": "left for you"
                                 + ("" if answer else f" — add '{topic}' to your screening answers")})

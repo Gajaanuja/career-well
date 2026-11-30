@@ -17,6 +17,7 @@ DEFAULT_PROFILE = {
     "salary_expectation": "",     # free text, e.g. "USD 70,000 per year"
     "salary_min": "",             # numbers only, e.g. "65000"
     "salary_max": "",
+    "salary_currency": "USD",     # currency of the three salary values; converted to the job's currency
     "notice_period": "",          # e.g. "1 month"
     # The next values come from "screening_defaults" in profile.json (git-ignored).
     "years_experience": "",
