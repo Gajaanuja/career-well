@@ -27,6 +27,7 @@ _load_env_file()
 import job_sources
 import screening
 import salary
+import memory
 from docx import Document
 from docx.shared import Pt
 from playwright.sync_api import sync_playwright
@@ -1079,12 +1080,18 @@ Answer each application question. Rules:
   first-person sentences. Use real projects, tools and results from the CV and link them to this job and company.
   For "proudest project/accomplishment" questions, pick the CV project most relevant to this job and say why.
   No clichés, no placeholders, no invented numbers.
-- If a question can't be answered honestly from the CV, use null.
+- Use the candidate's PREVIOUS ANSWERS below for the same or related questions: they are the candidate's own
+  words and override anything you'd infer from the CV.
+- If you are not sure, or a question can't be answered honestly from the CV or previous answers, use null:
+  the candidate will answer it and you'll learn from that.
 Return ONLY JSON: {{"answers": {{"<id>": "<answer or null>", ...}}}}
 
 JOB: {job.get("title", "")} at {job.get("company", "")}
 JOB DESCRIPTION: {str(job.get("description", ""))[:2500]}
 CV: {cv_text[:5000]}
+
+PREVIOUS ANSWERS BY THE CANDIDATE:
+{memory.examples_for_ai() or "(none yet)"}
 
 QUESTIONS:
 {listing}
@@ -1163,6 +1170,7 @@ def _answer_pass(frame, job: dict, profile: dict, use_ai: bool, done_labels: set
     records = []
     cv_text = _base_cv_text()
     company = (job or {}).get("company", "")
+    learned_all = memory.load()
     open_qs = []
     for q in screening.collect_questions(frame):
         if q["filled"] or not q["label"].strip() or q["label"][:150] in done_labels:
@@ -1189,10 +1197,14 @@ def _answer_pass(frame, job: dict, profile: dict, use_ai: bool, done_labels: set
                                                       numeric=q.get("type") == "number")
         if topic == "race" and q["options"]:
             answer = screening.pick_race(q["options"], answer, (profile or {}).get("country", ""))
+        learned = None if topic in ("name", "salary", "location") else memory.lookup(q["label"], company, learned_all)
+        if learned and (not q["options"] or screening.pick_option(q["options"], learned["answer"].split(",")[0])):
+            answer, topic = learned["answer"], "learned"
         if topic:
             if answer and screening.apply_answer(frame, q, answer):
-                records.append({"question": q["label"][:150], "answer": answer,
-                                "source": f"your profile ({topic}{', ' + salary_note if salary_note else ''})"})
+                source = ("learned from your earlier answer" if topic == "learned"
+                          else f"your profile ({topic}{', ' + salary_note if salary_note else ''})")
+                records.append({"question": q["label"][:150], "answer": answer, "source": source})
             elif q["required"]:
                 records.append({"question": q["label"][:150], "answer": "", "source": "left for you"
                                 + ("" if answer else f" — add '{topic}' to your screening answers")})
@@ -1360,6 +1372,55 @@ def _run_application_flow(context, page, job_url: str, cv_path: str, log=print, 
     return result
 
 
+def _snapshot_answers(browser) -> dict:
+    """{question label: (kind, current value)} for every question in every open tab/frame."""
+    snap = {}
+    for pg in list(browser.pages):
+        try:
+            frames = [pg.main_frame] + [f for f in pg.frames if f != pg.main_frame and not f.is_detached()]
+        except Exception:
+            continue
+        for fr in frames:
+            for q in screening.collect_questions(fr):
+                if q["label"].strip() and q.get("value"):
+                    snap[q["label"].strip()] = (q["kind"], q["value"])
+    return snap
+
+
+def _same_answer(given: str, agent_answer: str) -> bool:
+    """True if what's on the form is what the agent put there (e.g. 'Yes, I consent' for 'Yes')."""
+    g, a = screening._norm(given), screening._norm(agent_answer)
+    return bool(g == a or screening.pick_option([given], agent_answer) or a and (a in g or g in a))
+
+
+def _watch_and_learn(browser, agent_records: list[dict], job: dict) -> list[dict]:
+    """While you finish the form, notes what you fill in. When you close the window, saves:
+    - answers to questions the agent left for you (or never saw, e.g. later steps)
+    - answers you changed from what the agent filled in (corrections)."""
+    closed = {"yes": False}
+    browser.on("close", lambda *_: closed.update(yes=True))
+    agent = {r["question"][:150]: r.get("answer", "") for r in agent_records}
+    latest = {}
+    while not closed["yes"]:
+        try:
+            latest.update(_snapshot_answers(browser))
+            pages = [p for p in browser.pages if not p.is_closed()]
+            if not pages:
+                break
+            pages[-1].wait_for_timeout(2000)
+        except Exception:
+            break  # browser closed or crashed
+    learned = []
+    for label, (kind, value) in latest.items():
+        agent_answer = agent.get(label[:150], "")
+        if agent_answer and _same_answer(value, agent_answer):
+            continue  # agent's own answer, unchanged
+        if memory.remember(label, value, kind, job.get("company", "")):
+            learned.append({"question": label[:150], "answer": value,
+                            "why": "you corrected it" if agent_answer else "you answered it"})
+    return learned
+
+
 def auto_fill_application(job_url: str, cv_path: str, wait_for_user: bool = True, auto_submit: bool = False,
                           job: dict | None = None, profile: dict | None = None,
                           answer_questions: bool = False, use_ai: bool = True) -> dict:
@@ -1368,7 +1429,7 @@ def auto_fill_application(job_url: str, cv_path: str, wait_for_user: bool = True
     Never raises if the browser/page is closed. Waits until you quit the browser window."""
     result = {"cv_uploaded": False, "fields_filled": 0, "steps": 0, "reached_submit": False,
               "clicked_apply": False, "submitted": False, "manual_only": False, "status": "", "error": None,
-              "answers": []}
+              "answers": [], "learned": []}
     if job_sources.is_manual_only(job_url):
         open_in_default_browser(job_url, cv_path)
         result.update(manual_only=True, status="LinkedIn/Indeed job: opened in your normal browser and showed the "
@@ -1408,10 +1469,9 @@ def auto_fill_application(job_url: str, cv_path: str, wait_for_user: bool = True
                 elif wait_for_user:
                     print("\nCheck the application in the browser and submit it yourself. "
                           "Quit the browser window (Cmd+Q) when you're done.")
-                    try:
-                        browser.wait_for_event("close", timeout=0)  # 0 = wait indefinitely
-                    except Exception:
-                        pass  # browser closed or crashed - that's fine
+                    result["learned"] = _watch_and_learn(browser, result.get("answers", []), job or {})
+                    if result["learned"]:
+                        print(f"Learned {len(result['learned'])} answer(s) from you for next time.")
             finally:
                 try:
                     browser.close()

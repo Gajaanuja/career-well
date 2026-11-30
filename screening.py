@@ -304,13 +304,13 @@ COLLECT_JS = r"""() => {
       if (!g) {
         const c = container(e);
         g = groups[key] = {id: n++, kind: type, label: (questionText(e) || txt(c) || labelOf(e)).slice(0, 300),
-                           options: [], required: req, filled: false};
+                           options: [], required: req, filled: false, value: ''};
         qs.push(g);
       }
       const opt = txt(e.labels && e.labels[0]) || e.getAttribute('aria-label') || e.value;
       e.setAttribute('data-ja-q', g.id); e.setAttribute('data-ja-opt', opt);
       g.options.push(opt);
-      if (e.checked) g.filled = true;
+      if (e.checked) { g.filled = true; g.value = g.value ? g.value + ', ' + opt : opt; }
       if (req) g.required = true;
       continue;
     }
@@ -318,10 +318,13 @@ COLLECT_JS = r"""() => {
     if (!vis(e) && !isCombo) continue;
     const id = n++; e.setAttribute('data-ja-q', id);
     const kind = e.tagName === 'SELECT' ? 'select' : e.tagName === 'TEXTAREA' ? 'textarea' : isCombo ? 'combobox' : 'text';
-    let filled = false, options = [];
-    if (kind === 'select') { options = [...e.options].filter(o => o.value).map(o => txt(o)); filled = !!e.value; }
-    else if (kind === 'combobox') filled = !!chosenValue(e); else filled = !!String(e.value || '').trim();
-    qs.push({id, kind, label: labelOf(e).slice(0, 300), options, required: req, filled, type});
+    let filled = false, options = [], value = '';
+    if (kind === 'select') {
+      options = [...e.options].filter(o => o.value).map(o => txt(o)); filled = !!e.value;
+      value = filled && e.selectedOptions[0] ? txt(e.selectedOptions[0]) : '';
+    } else if (kind === 'combobox') { value = chosenValue(e); filled = !!value; }
+    else { value = String(e.value || '').trim(); filled = !!value; }
+    qs.push({id, kind, label: labelOf(e).slice(0, 300), options, required: req, filled, type, value});
   }
   return qs;
 }"""

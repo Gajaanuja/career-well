@@ -13,7 +13,7 @@ _MTIMES = sys.modules.setdefault("_job_finder_mtimes", type(sys)("_job_finder_mt
 
 def _load_fresh_modules():
     changed = False
-    for name in ("job_sources", "screening", "salary", "job_agent"):  # job_agent last: it imports the others
+    for name in ("job_sources", "screening", "salary", "memory", "job_agent"):  # job_agent last: it imports the others
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
         try:
             mtime = os.path.getmtime(path)
@@ -31,6 +31,7 @@ _load_fresh_modules()
 import job_agent  # noqa: E402
 import job_sources  # noqa: E402
 import screening  # noqa: E402
+import memory  # noqa: E402
 
 st.set_page_config(page_title="Job Finder Agent", page_icon="🛡️", layout="wide")
 
@@ -311,6 +312,29 @@ with st.sidebar:
                 st.success("Saved.")
                 st.rerun()
 
+    learned = memory.load()
+    with st.expander(f"🧠 Learned answers ({len(learned)})"):
+        st.caption("Questions you answered or corrected yourself in the browser. They're reused for the same "
+                   "or very similar question next time, and shown to the AI as examples. Long answers "
+                   "(e.g. 'Why us?') are only reused for the same company. Edit or delete rows here.")
+        if learned:
+            edited = st.data_editor(
+                [{"Question": e["question"], "Answer": e["answer"], "Company": e.get("company", "")} for e in learned],
+                num_rows="dynamic", width="stretch", hide_index=True, key="learned_editor",
+                column_config={"Question": st.column_config.TextColumn(width="medium", disabled=True)})
+            if st.button("Save learned answers", width="stretch"):
+                rows = edited.to_dict("records") if hasattr(edited, "to_dict") else edited
+                by_q = {e["question"]: e for e in learned}
+                memory.save([{**by_q.get(r["Question"], {"key": memory.norm(r["Question"] or ""), "kind": ""}),
+                              "question": r["Question"], "answer": str(r["Answer"]).strip(),
+                              "company": r.get("Company") or ""}
+                             for r in rows if r.get("Question") and str(r.get("Answer") or "").strip()])
+                st.success("Saved.")
+                st.rerun()
+        else:
+            st.caption("Nothing yet. When the agent leaves a question for you, answer it in the browser window "
+                       "and it's remembered when you close the window.")
+
     st.divider()
     ai_ready = job_agent.gemini_available()
     use_ai = st.toggle(
@@ -427,6 +451,11 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
             st.dataframe(
                 [{"Question": a["question"], "Answer": a["answer"] or "—", "From": a["source"]} for a in fill["answers"]],
                 width="stretch", hide_index=True)
+        if fill.get("learned"):
+            st.markdown(f"**🧠 Learned {len(fill['learned'])} answer(s) from you** — used automatically next time "
+                        "(edit them under 🧠 Learned answers in the sidebar)")
+            st.dataframe([{"Question": a["question"], "Your answer": a["answer"], "": a["why"]}
+                          for a in fill["learned"]], width="stretch", hide_index=True)
     if st.button("Continue", key=f"continue_{idx}"):
         st.rerun()
 
