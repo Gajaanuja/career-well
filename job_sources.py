@@ -99,10 +99,37 @@ def set_preferences(prefs: dict | None):
     _prefs = {**DEFAULT_PREFS, **{k: v for k, v in (prefs or {}).items() if not k.startswith("_")}}
     # per track: (name, [(keyword, regex)]) - multi-word keywords like "data scientist" are specific enough
     # on their own, so they skip the extra role-word check.
-    _prefs["_tracks"] = [(t["name"], [(k, _kw_regex([k])) for k in t.get("keywords", []) if k.strip()])
-                         for t in _prefs["tracks"] if t.get("name")]
+    # A track may carry its own role_words/exclude (from a saved preference set); otherwise the global ones apply.
     _prefs["_role"] = _kw_regex(_prefs["role_words"])
     _prefs["_exclude"] = _kw_regex(_prefs["exclude"])
+    _prefs["_tracks"] = [
+        (t["name"], [(k, _kw_regex([k])) for k in t.get("keywords", []) if k.strip()],
+         _kw_regex(t["role_words"]) if "role_words" in t else _prefs["_role"],
+         _kw_regex(t["exclude"]) if "exclude" in t else _prefs["_exclude"])
+        for t in _prefs["tracks"] if t.get("name")]
+
+
+def merge_preference_sets(sets: list[dict]) -> dict:
+    """Combines several saved preference sets into one search. Each set's job types keep that set's own
+    role words and skip words; countries, search phrases and remote are combined; the longest age limit wins."""
+    sets = [{**DEFAULT_PREFS, **s} for s in sets if s]
+    if not sets:
+        return dict(DEFAULT_PREFS)
+    if len(sets) == 1:
+        return sets[0]
+    uniq = lambda items: list(dict.fromkeys(items))
+    tracks = []
+    for s in sets:
+        for t in s["tracks"]:
+            tracks.append({**t, "role_words": t.get("role_words", s["role_words"]),
+                           "exclude": t.get("exclude", s["exclude"])})
+    return {
+        "tracks": tracks, "role_words": [], "exclude": [],
+        "regions": uniq(r for s in sets for r in s["regions"]),
+        "include_remote": any(s["include_remote"] for s in sets),
+        "max_age_days": max(int(s["max_age_days"]) for s in sets),
+        "adzuna_queries": uniq(q for s in sets for q in s["adzuna_queries"]),
+    }
 
 
 # --- Location -> region -----------------------------------------------------
@@ -159,12 +186,12 @@ def _is_generic(location: str) -> bool:
 
 def classify(title: str) -> str | None:
     """Returns the track (category) this title belongs to, or None if it isn't a job you want."""
-    if _prefs["_exclude"] and _prefs["_exclude"].search(title):
-        return None
-    for name, kws in _prefs["_tracks"]:
+    for name, kws, role_rx, exclude_rx in _prefs["_tracks"]:
+        if exclude_rx and exclude_rx.search(title):
+            continue
         for kw, rx in kws:
             if rx and rx.search(title):
-                if len(kw.split()) >= 2 or not _prefs["_role"] or _prefs["_role"].search(title):
+                if len(kw.split()) >= 2 or not role_rx or role_rx.search(title):
                     return name
     return None
 

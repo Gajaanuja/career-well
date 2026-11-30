@@ -41,9 +41,38 @@ with st.sidebar:
     if st.button("👀 Preview a Demo CV", width="stretch"):
         st.session_state["show_demo"] = True
 
-    prefs = {**job_sources.DEFAULT_PREFS, **settings.get("job_prefs", {})}
-    with st.expander("🎯 Job preferences", expanded=not settings.get("job_prefs")):
+    # --- Saved preference sets: several named sets; the search uses all the ticked ones ---
+    presets = settings.get("pref_presets")
+    if not presets:  # first run: turn the current preferences into a set
+        presets = {"My preferences": settings.get("job_prefs") or {
+            k: v for k, v in job_sources.DEFAULT_PREFS.items() if k != "home_country"}}
+        settings["pref_presets"] = presets
+        settings["active_presets"] = list(presets)
+        job_agent.save_app_settings(settings)
+    active = [n for n in settings.get("active_presets", []) if n in presets] or list(presets)[:1]
+
+    def save_presets(active_names):
+        settings["pref_presets"] = presets
+        settings["active_presets"] = active_names
+        settings["job_prefs"] = job_sources.merge_preference_sets([presets[n] for n in active_names])
+        job_agent.save_app_settings(settings)
+
+    with st.expander(f"🎯 Job preferences — {', '.join(active)}", expanded=not settings.get("job_prefs")):
+        chosen_sets = st.multiselect("Search with these saved sets", list(presets), active,
+                                     help="Tick several to search for all of them at once. "
+                                          "Each set keeps its own skip words and role words.")
+        if chosen_sets and chosen_sets != active:
+            save_presets(chosen_sets)
+            st.rerun()
+        elif not chosen_sets:
+            st.caption("Pick at least one set.")
+
+        NEW = "➕ New set"
+        edit_name = st.selectbox("Edit set", list(presets) + [NEW], key="edit_preset")
+        prefs = {**job_sources.DEFAULT_PREFS, **(presets.get(edit_name) or {})}
         with st.form("prefs_form"):
+            set_name = st.text_input("Set name", "" if edit_name == NEW else edit_name,
+                                     placeholder="e.g. Data Science")
             tracks_text = st.text_area(
                 "Kinds of jobs I want — one per line as `Name: keyword, keyword`",
                 "\n".join(f"{t['name']}: {', '.join(t['keywords'])}" for t in prefs["tracks"]),
@@ -60,11 +89,12 @@ with st.sidebar:
                                      [r for r in prefs["regions"] if r in job_sources.ALL_REGIONS])
             include_remote = st.checkbox("Also include fully remote jobs (no country given)", prefs["include_remote"])
             max_age = st.slider("Only jobs posted in the last … days", 1, 60, int(prefs["max_age_days"]))
-            queries = st.text_area("Adzuna search phrases (one per line)", "\n".join(prefs["adzuna_queries"]),
+            queries = st.text_area("Search phrases (one per line)", "\n".join(prefs["adzuna_queries"]),
                                    height=80)
             c1, c2 = st.columns(2)
-            save_prefs = c1.form_submit_button("Save", type="primary", width="stretch")
-            reset_prefs = c2.form_submit_button("Reset", width="stretch")
+            save_prefs = c1.form_submit_button("Save set", type="primary", width="stretch")
+            delete_prefs = c2.form_submit_button("Delete set", width="stretch",
+                                                 disabled=edit_name == NEW or len(presets) == 1)
         if save_prefs:
             tracks = []
             for line in tracks_text.splitlines():
@@ -73,25 +103,38 @@ with st.sidebar:
                 name, _, kws = line.partition(":")
                 words = [w.strip() for w in (kws or name).split(",") if w.strip()]
                 tracks.append({"name": name.strip(), "keywords": words})
-            if not tracks or not regions and not include_remote:
+            set_name = set_name.strip()
+            if not set_name:
+                st.error("Give the set a name.")
+            elif set_name != edit_name and set_name in presets:
+                st.error(f"A set called '{set_name}' already exists.")
+            elif not tracks or not regions and not include_remote:
                 st.error("Add at least one kind of job and one country (or remote).")
             else:
-                settings["job_prefs"] = {
+                if edit_name in presets and set_name != edit_name:  # renamed
+                    presets.pop(edit_name)
+                    active = [set_name if n == edit_name else n for n in active]
+                presets[set_name] = {
                     "tracks": tracks,
                     "role_words": [w.strip() for w in role_words.split(",") if w.strip()] if use_role_words else [],
                     "exclude": [w.strip() for w in exclude.split(",") if w.strip()],
                     "regions": regions, "include_remote": include_remote, "max_age_days": max_age,
                     "adzuna_queries": [q.strip() for q in queries.splitlines() if q.strip()],
                 }
-                job_agent.save_app_settings(settings)
-                st.session_state["prefs_saved"] = True
+                if edit_name == NEW:
+                    active = active + [set_name]  # a new set is searched straight away
+                save_presets(active)
+                st.session_state["prefs_saved"] = set_name
+                st.session_state.pop("edit_preset", None)
                 st.rerun()
-        if reset_prefs:
-            settings.pop("job_prefs", None)
-            job_agent.save_app_settings(settings)
+        if delete_prefs and edit_name in presets:
+            presets.pop(edit_name)
+            save_presets([n for n in active if n != edit_name] or list(presets)[:1])
+            st.session_state.pop("edit_preset", None)
             st.rerun()
-        if st.session_state.pop("prefs_saved", False):
-            st.success("Saved. Click **Find New Jobs Now** to search with them.")
+        saved_name = st.session_state.pop("prefs_saved", None)
+        if saved_name:
+            st.success(f"Saved '{saved_name}'. Click **Find New Jobs Now** to search with: {', '.join(active)}.")
         queued = job_agent.load_pending_jobs()
         stale = [j for j in queued if not job_agent.job_matches_preferences(j, settings.get("job_prefs"))]
         if stale and st.button(f"🧹 Remove {len(stale)} queued job(s) that don't match", width="stretch"):
