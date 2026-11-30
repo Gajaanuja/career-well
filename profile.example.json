@@ -1,0 +1,56 @@
+{
+  "contact": {
+    "full_name": "Alex Example",
+    "first_name": "Alex",
+    "last_name": "Example",
+    "email": "alex@example.com",
+    "phone": "+10000000000",
+    "location": "City, Country",
+    "linkedin": "https://www.linkedin.com/in/your-profile/",
+    "github": "https://github.com/your-username",
+    "portfolio": "https://your-portfolio.example.com/",
+    "current_company": "Current Company Ltd",
+    "cv_contact_line": "City | +10000000000 | alex@example.com"
+  },
+  "cv": {
+    "experience": [
+      [
+        "Software Engineer | Company, City (Jan 2022 - Present)",
+        "What you did and achieved."
+      ]
+    ],
+    "projects": [
+      [
+        "Project name",
+        "One-line description."
+      ]
+    ],
+    "education": [
+      "Degree \u2014 University (Start - End)"
+    ],
+    "certifications": [
+      "Certification \u2014 Issuer"
+    ]
+  },
+  "story": {
+    "summary_intro": "Software Engineer with N years of experience at Company, holding a degree in X.",
+    "projects_line": "project A and project B",
+    "mobile_focus": "hands-on Android and iOS development",
+    "security_focus": "security training and certifications you hold",
+    "facts_to_keep": "experience (...), education (...), projects (...), certifications (...)",
+    "why_us_answer": "I'm excited about the {title} role at {company} because ... ({title} and {company} are filled in automatically)",
+    "about_me_answer": "Two or three sentences about you."
+  },
+  "screening_defaults": {
+    "years_experience": "",
+    "current_title": "",
+    "current_company": "",
+    "country": "",
+    "city": "",
+    "highest_education": "",
+    "university": "",
+    "other_universities": "",
+    "field_of_study": "",
+    "over_18": ""
+  }
+}

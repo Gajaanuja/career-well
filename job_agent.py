@@ -1,0 +1,1388 @@
+import os
+import sys
+import json
+import re
+import time
+import subprocess
+
+
+def _load_env_file(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
+    """Loads KEY=value lines from .env (git-ignored) into the environment. Real environment variables win."""
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key, value = key.strip(), value.strip().strip('"').strip("'")
+                if key and value and not os.environ.get(key):
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+_load_env_file()
+
+import job_sources
+import screening
+from docx import Document
+from docx.shared import Pt
+from playwright.sync_api import sync_playwright
+
+# --- Optional Gemini setup -------------------------------------------------
+# Gemini is NOT required. If the SDK or an API key is missing, or the API is
+# overloaded (503) / rate-limited (429), CV tailoring falls back to an offline
+# keyword-matching method so the app keeps working.
+#   USE_GEMINI=0           -> never call Gemini
+#   GEMINI_MODELS=a,b,c    -> models to try in order (fallbacks on overload)
+try:
+    from google import genai
+    from google.genai import errors as genai_errors
+except ImportError:
+    genai = None
+    genai_errors = None
+
+GEMINI_MODELS = [
+    m.strip() for m in os.environ.get(
+        "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.1-flash-lite"
+    ).split(",") if m.strip()
+]
+GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "15"))          # per request
+GEMINI_TOTAL_BUDGET_SECONDS = int(os.environ.get("GEMINI_TOTAL_BUDGET_SECONDS", "30"))  # whole CV, then offline
+
+_client = None
+LAST_TAILOR_SOURCE = None  # "gemini:<model>" or "offline", for the UI to display
+
+
+def gemini_available() -> bool:
+    if os.environ.get("USE_GEMINI", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return genai is not None and bool(
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    )
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        # Disable the SDK's own long retry loop; we handle retries + model fallback ourselves.
+        try:
+            _client = genai.Client(
+                http_options=genai.types.HttpOptions(
+                    timeout=GEMINI_TIMEOUT_SECONDS * 1000,  # milliseconds; stops a slow model from hanging the app
+                    retry_options=genai.types.HttpRetryOptions(attempts=1),
+                )
+            )
+        except Exception:
+            _client = genai.Client()
+    return _client
+
+# --- Your personal details live in profile.json (git-ignored). See profile.example.json. ---
+PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profile.json")
+_EMPTY_PROFILE = {
+    "contact": {"full_name": "", "first_name": "", "last_name": "", "email": "", "phone": "", "location": "",
+                "linkedin": "", "github": "", "portfolio": "", "current_company": "", "cv_contact_line": ""},
+    "cv": {"experience": [], "projects": [], "education": [], "certifications": []},
+    "story": {"summary_intro": "", "projects_line": "", "mobile_focus": "", "security_focus": "",
+              "facts_to_keep": "", "why_us_answer": "", "about_me_answer": ""},
+    "screening_defaults": {},
+}
+
+
+def load_profile() -> dict:
+    try:
+        with open(PROFILE_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        print("[Profile] profile.json not found: copy profile.example.json to profile.json and fill it in.")
+        data = {}
+    except ValueError as e:
+        print(f"[Profile] profile.json is not valid JSON ({e}); using empty details.")
+        data = {}
+    return {section: ({**default, **data.get(section, {})} if isinstance(default, dict) else data.get(section, default))
+            for section, default in _EMPTY_PROFILE.items()}
+
+
+PROFILE = load_profile()
+CANDIDATE_PROFILE = PROFILE["contact"]
+STORY = PROFILE["story"]
+screening.DEFAULT_PROFILE.update({k: v for k, v in PROFILE["screening_defaults"].items() if v != ""})
+screening.STORY = STORY
+
+TARGET_ROLES = [
+    {"query": "Junior Information Security Analyst OR SOC Analyst", "level": "Entry-Level InfoSec"},
+    {"query": "Mobile Application Security Engineer OR Android Security", "level": "Mid-Level Mobile AppSec"}
+]
+
+TARGET_LOCATIONS = [
+    {"label": "Sri Lanka",            "location": "Sri Lanka",      "sites": ["linkedin", "google"],           "country_indeed": None},
+    {"label": "US",                   "location": "United States",  "sites": ["linkedin", "indeed", "google"], "country_indeed": "usa"},
+    {"label": "Singapore",            "location": "Singapore",      "sites": ["linkedin", "indeed", "google"], "country_indeed": "singapore"},
+    {"label": "Australia",            "location": "Australia",      "sites": ["linkedin", "indeed", "google"], "country_indeed": "australia"},
+    {"label": "New Zealand",          "location": "New Zealand",    "sites": ["linkedin", "indeed", "google"], "country_indeed": "new zealand"},
+    {"label": "Europe (UK)",          "location": "United Kingdom", "sites": ["linkedin", "indeed", "google"], "country_indeed": "uk"},
+    {"label": "Europe (Germany)",     "location": "Germany",        "sites": ["linkedin", "indeed", "google"], "country_indeed": "germany"},
+    {"label": "Europe (Netherlands)", "location": "Netherlands",    "sites": ["linkedin", "indeed", "google"], "country_indeed": "netherlands"},
+    {"label": "Europe (Ireland)",     "location": "Ireland",        "sites": ["linkedin", "indeed", "google"], "country_indeed": "ireland"},
+]
+
+BASE_CV_PATH = "base_cv.docx"
+SEEN_JOBS_FILE = "seen_jobs.json"
+PENDING_JOBS_FILE = "pending_jobs.json"
+
+def ensure_base_cv_exists():
+    """Creates base_cv.docx from your CV details if it does not already exist."""
+    if os.path.exists(BASE_CV_PATH):
+        return
+
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name = "Calibri"
+    style.font.size = Pt(10.5)
+
+    c, cv = CANDIDATE_PROFILE, PROFILE["cv"]
+    doc.add_heading(c["full_name"] or "Your Name", level=0)
+    links = " | ".join(f"{label}: {c[k]}" for label, k in (("Portfolio", "portfolio"), ("LinkedIn", "linkedin"),
+                                                            ("GitHub", "github")) if c.get(k))
+    doc.add_paragraph("\n".join(x for x in (c.get("cv_contact_line", ""), links) if x))
+
+    doc.add_heading("Professional Summary", level=1)
+    doc.add_paragraph("{{SUMMARY}}")
+
+    doc.add_heading("Technical Skills", level=1)
+    doc.add_paragraph("{{SKILLS}}")
+
+    doc.add_heading("Experience", level=1)
+    for title, desc in cv["experience"]:
+        p = doc.add_paragraph()
+        p.add_run(title).bold = True
+        p.add_run(f"\n{desc}")
+
+    doc.add_heading("Projects", level=1)
+    for title, desc in cv["projects"]:
+        p = doc.add_paragraph()
+        p.add_run(title).bold = True
+        p.add_run(f" — {desc}")
+
+    doc.add_heading("Education", level=1)
+    doc.add_paragraph("\n".join(cv["education"]))
+
+    doc.add_heading("Certifications", level=1)
+    doc.add_paragraph("\n".join(f"• {x}" for x in cv["certifications"]))
+
+    doc.save(BASE_CV_PATH)
+    print(f"Created {BASE_CV_PATH} from your CV profile.")
+
+APP_SETTINGS_FILE = "app_settings.json"
+
+DEMO_JOB = {
+    "title": "SOC Analyst",
+    "company": "Demo Company",
+    "description": ("We are hiring a Junior SOC Analyst to monitor SIEM alerts, triage security incidents, "
+                    "support incident response, perform log analysis on Linux systems and write Python scripts "
+                    "to automate detection. Knowledge of digital forensics and the OWASP Top 10 is a plus."),
+}
+
+
+# --- Application tracker ---------------------------------------------------------
+TRACKER_FILE = "applications.json"
+STATUSES = ["To confirm", "Applied", "Interviewing", "Offer", "Rejected", "Withdrawn", "Not applied"]
+
+
+def job_key(company: str, title: str) -> str:
+    """Same job seen on two sites -> same key (company + title, ignoring case/punctuation/'Inc.' etc.)."""
+    c = re.sub(r"\b(inc|llc|ltd|limited|gmbh|corp|corporation|co|plc|pvt|private)\b|[^a-z0-9]", "", (company or "").lower())
+    t = re.sub(r"\(.*?\)|[^a-z0-9]", "", (title or "").lower())
+    return f"{c}|{t}"
+
+
+def load_tracker() -> list[dict]:
+    try:
+        with open(TRACKER_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return _import_old_log()
+
+
+def save_tracker(entries: list[dict]):
+    with open(TRACKER_FILE, "w") as f:
+        json.dump(entries, f, indent=2)
+
+
+def _import_old_log() -> list[dict]:
+    """First run: bring in applications recorded before the tracker existed."""
+    entries = []
+    try:
+        old = json.load(open(APPLICATIONS_LOG_FILE))
+    except (OSError, ValueError, NameError):
+        return entries
+    for e in old:
+        url = e.get("job_url", "")
+        title, company = "(unknown role)", re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+        m = re.search(r"greenhouse\.io/([^/]+)/jobs/(\d+)", url)
+        if m:
+            company = m.group(1).title()
+            try:
+                import requests
+                title = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}",
+                                     timeout=10).json().get("title", title)
+            except Exception:
+                pass
+        entries.append({"date": e.get("time", "")[:10], "company": company, "title": title, "location": "",
+                        "source": "", "job_url": url, "cv": e.get("cv", ""),
+                        "status": "Applied" if e.get("outcome") == "submitted" else "To confirm",
+                        "notes": f"Imported: {e.get('outcome', '')}"[:200]})
+    if entries:
+        save_tracker(entries)
+    return entries
+
+
+def record_application(job: dict, cv_path: str, status: str, notes: str = ""):
+    """Adds (or updates) a job in the tracker."""
+    entries = load_tracker()
+    key = job_key(job.get("company", ""), job.get("title", ""))
+    entry = next((e for e in entries if e["job_url"] == job.get("job_url")
+                  or job_key(e["company"], e["title"]) == key), None)
+    if entry is None:
+        entry = {"date": time.strftime("%Y-%m-%d"), "company": job.get("company", ""), "title": job.get("title", ""),
+                 "location": job.get("location", ""), "source": job.get("source", ""),
+                 "job_url": job.get("job_url", ""), "cv": os.path.basename(cv_path or ""), "status": status,
+                 "notes": notes}
+        entries.append(entry)
+    else:
+        if STATUSES.index(status) < len(STATUSES) and entry["status"] in ("To confirm", "Not applied"):
+            entry["status"] = status
+        if notes:
+            entry["notes"] = (entry.get("notes", "") + " | " + notes).strip(" |")[:500]
+    save_tracker(entries)
+
+
+def already_handled(job: dict, seen_urls: set, tracker_keys: set) -> bool:
+    """True if you've applied to / dismissed this job before, even if it shows up on another site."""
+    return (job.get("job_url") in seen_urls or job.get("apply_url") in seen_urls
+            or job_key(job.get("company", ""), job.get("title", "")) in tracker_keys)
+
+
+def job_matches_preferences(job: dict, prefs: dict | None) -> bool:
+    """Used to tidy the queue after you change your job preferences."""
+    job_sources.set_preferences(prefs)
+    return bool(job_sources.classify(job.get("title", ""))) and job_sources.region_wanted(job.get("search_region"))
+
+
+def load_app_settings() -> dict:
+    try:
+        with open(APP_SETTINGS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_app_settings(settings: dict):
+    with open(APP_SETTINGS_FILE, "w") as f:
+        json.dump(settings, f, indent=2)
+
+
+def read_cv_paragraphs(path: str) -> list[tuple[str, bool]]:
+    """(text, is_heading) for each non-empty paragraph, for previewing a CV in the UI."""
+    return [(p.text, _is_heading(p)) for p in Document(path).paragraphs if p.text.strip()]
+
+
+def send_macos_notification(title: str, subtitle: str, message: str):
+    """Triggers a native macOS banner notification via osascript."""
+    safe_title = title.replace('"', '\\"')
+    safe_subtitle = subtitle.replace('"', '\\"')
+    safe_message = message.replace('"', '\\"')
+    
+    script = f'display notification "{safe_message}" with title "{safe_title}" subtitle "{safe_subtitle}" sound name "Glass"'
+    subprocess.run(["osascript", "-e", script], check=False)
+
+def load_seen_jobs() -> set:
+    if os.path.exists(SEEN_JOBS_FILE):
+        with open(SEEN_JOBS_FILE, "r") as f:
+            return set(json.load(f))
+    return set()
+
+def save_seen_jobs(seen_urls: set):
+    with open(SEEN_JOBS_FILE, "w") as f:
+        json.dump(list(seen_urls), f, indent=2)
+
+def load_pending_jobs() -> list:
+    if os.path.exists(PENDING_JOBS_FILE):
+        with open(PENDING_JOBS_FILE, "r") as f:
+            return json.load(f)
+    return []
+
+def save_pending_jobs(pending_list: list):
+    with open(PENDING_JOBS_FILE, "w") as f:
+        json.dump(pending_list, f, indent=2)
+
+# LinkedIn/Indeed scraping is OFF by default: their terms forbid bots. Set ENABLE_JOBSPY=1 to turn it back on.
+ENABLE_JOBSPY = os.environ.get("ENABLE_JOBSPY", "0") == "1"
+
+
+def _scrape_linkedin_indeed() -> list[dict]:
+    """Old jobspy scraper (LinkedIn/Indeed/Google). Only used when ENABLE_JOBSPY=1."""
+    import pandas as pd
+    from jobspy import scrape_jobs
+    frames = []
+    for loc in TARGET_LOCATIONS:
+        for role in TARGET_ROLES:
+            kwargs = {"site_name": loc["sites"], "search_term": role["query"],
+                      "google_search_term": f"{role['query']} jobs in {loc['location']}",
+                      "location": loc["location"], "results_wanted": 3, "hours_old": 72}
+            if loc["country_indeed"]:
+                kwargs["country_indeed"] = loc["country_indeed"]
+            try:
+                jobs = scrape_jobs(**kwargs)
+                if not jobs.empty:
+                    jobs["target_category"] = role["level"]
+                    jobs["search_region"] = loc["label"]
+                    frames.append(jobs)
+            except Exception as e:
+                print(f"  [Warning] Skipped {loc['label']} ({role['level']}): {e}")
+    if not frames:
+        return []
+    df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["job_url"])
+    return [{"title": str(r.get("title", "Unknown Role")), "company": str(r.get("company", "Unknown Company")),
+             "location": str(r.get("location", "N/A")), "search_region": str(r.get("search_region", "N/A")),
+             "target_category": str(r.get("target_category", "N/A")), "job_url": str(r.get("job_url", "")).strip(),
+             "description": str(r.get("description", "")), "source": "LinkedIn/Indeed (scraped)"}
+            for _, r in df.iterrows()]
+
+
+def scrape_and_queue_new_roles(force: bool = False) -> list:
+    print("Checking job APIs (all companies) and your company boards...\n")
+    settings = load_app_settings()
+    seen_urls = load_seen_jobs()
+    pending_jobs = load_pending_jobs()
+    pending_urls = {job["job_url"] for job in pending_jobs}
+
+    found = job_sources.fetch_all(
+        boards=settings.get("boards") or job_sources.DEFAULT_BOARDS,
+        adzuna_id=settings.get("adzuna_app_id", ""),
+        adzuna_key=settings.get("adzuna_app_key", ""),
+        prefs={**settings.get("job_prefs", {}),
+               "home_country": settings.get("screening_profile", {}).get("country", "Sri Lanka")},
+        sources=settings.get("sources"),
+        jooble_key=settings.get("jooble_api_key", ""),
+        force=force,
+    )
+    if ENABLE_JOBSPY:
+        found += _scrape_linkedin_indeed()
+
+    tracker_keys = {job_key(e["company"], e["title"]) for e in load_tracker()}
+    pending_keys = {job_key(j.get("company", ""), j.get("title", "")) for j in pending_jobs}
+    newly_added, skipped = [], 0
+    for job in found:
+        url = job.get("job_url", "")
+        key = job_key(job.get("company", ""), job.get("title", ""))
+        if not url or url in pending_urls or key in pending_keys:
+            continue  # already in your queue (possibly from another site)
+        if already_handled(job, seen_urls, tracker_keys):
+            skipped += 1
+            continue
+        pending_jobs.append(job)
+        pending_urls.add(url)
+        pending_keys.add(key)
+        newly_added.append(job)
+    if skipped:
+        print(f"Skipped {skipped} job(s) you already applied to or dismissed.")
+
+    if newly_added:
+        save_pending_jobs(pending_jobs)
+        count = len(newly_added)
+        top_job = newly_added[0]
+        send_macos_notification(
+            title=f"Job Agent: {count} New Role{'s' if count > 1 else ''}",
+            subtitle=f"[{top_job['search_region']}] {top_job['title']} at {top_job['company']}",
+            message=f"{len(pending_jobs)} total pending. Open the dashboard or run job_agent.py to review."
+        )
+    print(f"\n{len(newly_added)} new job(s) added, {len(pending_jobs)} pending in total.")
+    return pending_jobs
+
+
+# Skills that can be highlighted offline when they appear in a job description.
+SKILL_BANK = {
+    "SOC Operations": ["soc", "security operations"],
+    "SIEM Monitoring": ["siem", "splunk", "qradar", "sentinel", "elastic", "log analysis"],
+    "Incident Response": ["incident response", "incident management", "triage"],
+    "Threat Detection & Analysis": ["threat", "detection", "alert"],
+    "Vulnerability Assessment": ["vulnerability", "vapt", "nessus", "qualys"],
+    "Penetration Testing": ["penetration", "pentest", "ethical hacking", "burp", "red team"],
+    "Digital Forensics": ["forensic", "dfir"],
+    "Network Security": ["network security", "firewall", "ids", "ips", "tcp/ip", "wireshark"],
+    "Linux": ["linux", "unix", "bash"],
+    "Cryptography & Hashing": ["cryptograph", "encryption", "hashing", "pki"],
+    "Mobile Application Security": ["mobile security", "mobile application security", "owasp masvs", "mastg", "appsec"],
+    "Android Security": ["android"],
+    "iOS / SwiftUI": ["ios", "swift"],
+    "Kotlin": ["kotlin"],
+    "Java": ["java"],
+    "Python": ["python", "scripting", "automation"],
+    "Flutter / Firebase": ["flutter", "firebase", "dart"],
+    "OWASP Top 10": ["owasp"],
+    "Secure Code Review": ["code review", "secure coding", "sast", "dast", "static analysis"],
+    "Reverse Engineering": ["reverse engineering", "frida", "jadx", "decompil"],
+    "Risk & Compliance (ISO 27001, NIST)": ["iso 27001", "nist", "compliance", "grc", "risk"],
+    "Software Testing & QA": ["testing", "qa", "test cases"],
+    "Git & CI/CD": ["git", "ci/cd", "devops", "devsecops"],
+}
+
+
+def _skill_relevance(skill: str, text: str) -> int:
+    """How strongly a CV skill matches the job text (0 = not mentioned)."""
+    sk = skill.lower().strip()
+    if not sk:
+        return 0
+    score = 3 if sk in text else 0
+    words = [w for w in re.split(r"[^a-z0-9+#]+", sk) if len(w) > 2 and w not in ("basic", "and", "the")]
+    score += sum(1 for w in words if re.search(r"\b" + re.escape(w), text))
+    for label, kws in SKILL_BANK.items():
+        if sk in label.lower() or label.lower() in sk or any(kw in sk for kw in kws):
+            score += sum(1 for kw in kws if kw in text)
+    return score
+
+
+def _offline_tailor(job_title: str, company: str, job_description: str, cv_skills: list[str], cv_text: str) -> dict:
+    """Keyword-based tailoring that needs no API. Only uses skills already on the CV."""
+    text = f"{job_title} {job_description}".lower()
+    cv_lower = cv_text.lower()
+
+    ranked = sorted(cv_skills, key=lambda sk: -_skill_relevance(sk, text))  # stable: keeps original order on ties
+    # Add job-relevant labels only when the CV itself already evidences them (e.g. projects/certs).
+    existing = {sk.lower() for sk in cv_skills}
+    extra = [label for label, kws in SKILL_BANK.items()
+             if label.lower() not in existing
+             and not any(kw in sk for sk in existing for kw in kws)  # already covered, e.g. "Basic Kotlin"
+             and any(re.search(r"\b" + re.escape(kw), text) for kw in kws)
+             and any(re.search(r"\b" + re.escape(kw), cv_lower) for kw in kws)]
+    matched_cv = [sk for sk in ranked if _skill_relevance(sk, text) > 0]
+    skills = matched_cv + extra + [sk for sk in ranked if sk not in matched_cv]
+
+    is_mobile = any(k in text for k in ["mobile", "android", "ios", "appsec", "application security"])
+    focus = (
+        "mobile application security" + (f", drawing on {STORY['mobile_focus']}" if STORY["mobile_focus"] else "")
+        if is_mobile else
+        "security operations, incident response and threat analysis"
+        + (f", backed by {STORY['security_focus']}" if STORY["security_focus"] else "")
+    )
+    top = ", ".join((matched_cv + extra)[:4]) or "secure software engineering"
+    summary = " ".join(x for x in (
+        STORY["summary_intro"],
+        f"Seeking the {job_title} role at {company}, with a focus on {focus}.",
+        f"Security project work includes {STORY['projects_line']}." if STORY["projects_line"] else "",
+        f"Brings relevant strengths in {top}.",
+    ) if x)
+    return {"tailored_summary": summary, "highlighted_skills": ", ".join(skills)}
+
+
+_model_cooldown: dict[str, float] = {}  # model -> time until which we skip it (busy / missing)
+
+
+def _call_with_deadline(fn, seconds: float):
+    """Runs fn in a daemon thread; gives up after `seconds` so a stalled request can never freeze the app."""
+    import threading
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except Exception as e:
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError(f"no reply within {seconds:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _gemini_tailor(prompt: str) -> tuple[dict, str] | None:
+    """Tries each Gemini model once, within a total time budget. Busy models are skipped for a few
+    minutes so the next CV doesn't wait on them again. Returns None if nothing answered in time."""
+    client = _get_client()
+    deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+    config = {"response_mime_type": "application/json"}
+    for model in GEMINI_MODELS:
+        if _model_cooldown.get(model, 0) > time.time():
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining < 3:
+            print("  [Gemini] Time budget used up.")
+            break
+        try:
+            response = _call_with_deadline(
+                lambda: client.models.generate_content(model=model, contents=prompt, config=config),
+                min(remaining, GEMINI_TIMEOUT_SECONDS),
+            )
+            raw = (response.text or "").strip().removeprefix("```json").removesuffix("```").strip()
+            updates = json.loads(raw)
+            if updates.get("tailored_summary") and updates.get("highlighted_skills"):
+                return updates, model
+        except Exception as e:
+            code = getattr(e, "code", None)
+            print(f"  [Gemini] {model} failed: {code or type(e).__name__} {str(e)[:100]}")
+            if code == 404:
+                _model_cooldown[model] = time.time() + 24 * 3600   # model doesn't exist for this key
+            elif code in (429, 500, 503, 504) or isinstance(e, TimeoutError):
+                _model_cooldown[model] = time.time() + 180         # busy: skip for 3 minutes
+    return None
+
+
+# --- Locating sections in an existing CV ---------------------------------
+SUMMARY_HEADINGS = ("professional summary", "summary", "profile", "about me", "career objective", "objective")
+SKILLS_HEADINGS = ("technical skills", "skills", "core skills", "key skills", "skills & tools")
+
+
+def _is_heading(p) -> bool:
+    text = p.text.strip()
+    if not text or len(text) > 40 or "\t" in text:
+        return False
+    if p.style is not None and p.style.name.lower().startswith(("heading", "title")):
+        return True
+    runs = [r for r in p.runs if r.text.strip()]
+    return bool(runs) and all(r.bold for r in runs)
+
+
+def _heading_index(paragraphs, names) -> int | None:
+    for i, p in enumerate(paragraphs):
+        if _is_heading(p) and p.text.strip().lower().rstrip(":") in names:
+            return i
+    return None
+
+
+def _section_body(paragraphs, heading_idx: int) -> list:
+    """Non-empty paragraphs between a heading and the next heading."""
+    body = []
+    for p in paragraphs[heading_idx + 1:]:
+        if _is_heading(p):
+            break
+        if p.text.strip():
+            body.append(p)
+    return body
+
+
+def _find_summary_paragraphs(paragraphs) -> list:
+    idx = _heading_index(paragraphs, SUMMARY_HEADINGS)
+    if idx is not None:
+        return _section_body(paragraphs, idx)
+    # No heading: use the first long prose paragraph before the first section heading.
+    for p in paragraphs:
+        if _is_heading(p) and p is not paragraphs[0]:
+            break
+        if len(p.text.strip()) > 120 and "http" not in p.text and "@" not in p.text:
+            return [p]
+    return []
+
+
+def _find_skills_paragraphs(paragraphs) -> list:
+    idx = _heading_index(paragraphs, SKILLS_HEADINGS)
+    return _section_body(paragraphs, idx) if idx is not None else []
+
+
+def _extract_cv_skills(paragraphs) -> list[str]:
+    text = " , ".join(p.text for p in _find_skills_paragraphs(paragraphs))
+    return [s.strip(" •-\t.") for s in re.split(r"[,;\n•|]", text) if s.strip(" •-\t.")]
+
+
+def _set_paragraph_text(p, text: str):
+    """Replace a paragraph's text while keeping the first run's font/formatting."""
+    runs = p.runs
+    if not runs:
+        p.add_run(text)
+        return
+    runs[0].text = text
+    for r in runs[1:]:
+        r._element.getparent().remove(r._element)
+
+
+def _remove_paragraph(p):
+    p._element.getparent().remove(p._element)
+
+
+def _replace_section(paras: list, text: str) -> bool:
+    if not paras:
+        return False
+    _set_paragraph_text(paras[0], text)
+    for extra in paras[1:]:
+        _remove_paragraph(extra)
+    return True
+
+
+def _apply_updates(doc, updates: dict) -> list[str]:
+    """Writes tailored text into the CV. Supports {{SUMMARY}}/{{SKILLS}} placeholders or
+    finds the summary/skills sections by heading. Returns a list of sections not found."""
+    paragraphs = doc.paragraphs
+    done_summary = done_skills = False
+    for p in paragraphs:
+        if "{{SUMMARY}}" in p.text:
+            _set_paragraph_text(p, p.text.replace("{{SUMMARY}}", updates["tailored_summary"]))
+            done_summary = True
+        elif "{{SKILLS}}" in p.text:
+            _set_paragraph_text(p, p.text.replace("{{SKILLS}}", updates["highlighted_skills"]))
+            done_skills = True
+
+    if not done_summary:
+        done_summary = _replace_section(_find_summary_paragraphs(paragraphs), updates["tailored_summary"])
+    if not done_skills:
+        done_skills = _replace_section(_find_skills_paragraphs(doc.paragraphs), updates["highlighted_skills"])
+
+    missing = [name for name, ok in (("summary", done_summary), ("skills", done_skills)) if not ok]
+    for name in missing:
+        print(f"  [CV] Could not find the {name} section in {BASE_CV_PATH}; left unchanged.")
+    return missing
+
+
+def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool = True, output_dir: str = ".") -> str:
+    """Creates a tailored CV. Uses Gemini when available, otherwise an offline fallback. Never raises on API errors."""
+    global LAST_TAILOR_SOURCE
+    ensure_base_cv_exists()
+    doc = Document(BASE_CV_PATH)
+    cv_text = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
+    cv_skills = _extract_cv_skills(doc.paragraphs)
+    job_description = "" if str(job_description).strip().lower() == "nan" else str(job_description or "")
+
+    updates = None
+    if use_ai and gemini_available():
+        prompt = f"""
+    Tailor {CANDIDATE_PROFILE["full_name"] or "the candidate"}'s Professional Summary and Technical Skills to align with the job description below.
+    Keep all factual {STORY["facts_to_keep"] or "experience, education, projects and certifications"} strictly accurate.
+    Return ONLY a JSON object with keys: "tailored_summary" (3-4 sentences, CV style with no personal pronouns) and "highlighted_skills" (comma-separated string, most job-relevant first).
+    "highlighted_skills" must only contain skills that are supported by the CV below. Do not invent tools or experience.
+    CANDIDATE'S CURRENT SKILLS: {", ".join(cv_skills)}
+
+    JOB: {job_title} at {company}
+    DESCRIPTION: {job_description[:3000]}
+    CURRENT CV: {cv_text[:3500]}
+    """
+        result = _gemini_tailor(prompt)
+        if result:
+            updates, model = result
+            LAST_TAILOR_SOURCE = f"gemini:{model}"
+        else:
+            print("  [Gemini] Unavailable right now - using offline tailoring instead.")
+
+    if updates is None:
+        updates = _offline_tailor(job_title, company, job_description, cv_skills, cv_text)
+        LAST_TAILOR_SOURCE = "offline"
+
+    safe_company = "".join(c if c.isalnum() else "_" for c in company)[:25]
+    safe_title = "".join(c if c.isalnum() else "_" for c in job_title)[:25]
+    os.makedirs(output_dir, exist_ok=True)
+    output_filename = os.path.join(output_dir, f"CV_{safe_company}_{safe_title}.docx")
+
+    _apply_updates(doc, updates)
+
+    doc.save(output_filename)
+    return os.path.abspath(output_filename)
+
+def _upload_cv(context, cv_path: str) -> bool:
+    """Uploads the CV to the most likely resume field (works for hidden inputs too). Skips if already attached."""
+    file_inputs = context.locator("input[type='file']")
+    n = file_inputs.count()
+    if n == 0:
+        return False
+    best = None
+    for i in range(n):
+        el = file_inputs.nth(i)
+        hint = " ".join([el.get_attribute("name") or "", el.get_attribute("id") or "",
+                         el.get_attribute("aria-label") or "", el.get_attribute("accept") or ""]).lower()
+        if "cover" in hint:
+            continue
+        if any(k in hint for k in ("resume", "cv", "curriculum")):
+            best = el
+            break
+        best = best or el
+    if best is None:
+        return False
+    try:
+        if best.evaluate("e => e.files && e.files.length > 0"):
+            return True
+    except Exception:
+        pass
+    handle = best.element_handle()
+    best.set_input_files(cv_path)
+    page = best.page
+    page.wait_for_timeout(1500)
+    # Accepted if the input now holds the file, the site swapped it for a file "chip",
+    # or the file name is shown on the page.
+    try:
+        if handle.evaluate("e => !e.isConnected || (e.files && e.files.length > 0)"):
+            return True
+    except Exception:
+        return True  # input was detached by the site after upload
+    try:
+        return os.path.basename(cv_path)[:30] in context.locator("body").inner_text()
+    except Exception:
+        return False
+
+
+LOCATION_SUGGESTIONS = ".dropdown-location, [role=option], .pac-item, [class*=suggestion] li, [class*=autocomplete] li"
+
+
+def _fill_location(context, el, value: str):
+    """Types the city and picks the matching suggestion if the site shows a place picker (e.g. Lever)."""
+    city = value.split(",")[0].strip()
+    el.click()
+    el.fill("")
+    el.type(city, delay=60)
+    for _ in range(8):  # suggestions load asynchronously
+        context.wait_for_timeout(500)
+        items = context.locator(LOCATION_SUGGESTIONS).filter(has_text=city)
+        all_texts = [t.strip() for t in items.all_inner_texts()]
+        texts = [t for t in all_texts if t]
+        if texts:
+            choice = screening.pick_location(texts, value)
+            if choice:
+                items.nth(all_texts.index(choice)).click()
+                return
+            break
+    el.fill(value)  # plain text field, or no suggestion in your country
+
+
+def _fill_matching_inputs(context, cv_path: str) -> tuple[bool, int]:
+    cv_uploaded = False
+    fields_filled = 0
+
+    try:
+        cv_uploaded = _upload_cv(context, cv_path)
+    except Exception:
+        pass
+
+    field_rules = [
+        (["first_name", "firstname", "first-name", "first name", "fname", "given-name", "given name"], CANDIDATE_PROFILE["first_name"]),
+        (["last_name", "lastname", "last-name", "last name", "lname", "family-name", "family name", "surname"], CANDIDATE_PROFILE["last_name"]),
+        (["full_name", "fullname", "full-name", "full name", "candidate_name", "applicant_name", "your name"], CANDIDATE_PROFILE["full_name"]),
+        (["email", "e-mail"], CANDIDATE_PROFILE["email"]),
+        (["phone", "mobile", "telephone", "tel"], CANDIDATE_PROFILE["phone"]),
+        (["current company", "current_company", "current employer", "employer", "org"], CANDIDATE_PROFILE["current_company"]),
+        (["location", "city", "address"], CANDIDATE_PROFILE["location"]),
+        (["linkedin"], CANDIDATE_PROFILE["linkedin"]),
+        (["github"], CANDIDATE_PROFILE["github"]),
+        (["portfolio", "website", "personal site", "url"], CANDIDATE_PROFILE["portfolio"]),
+    ]
+
+    inputs = context.locator("input:not([type='hidden']):not([type='file']):not([type='submit']):not([type='button']):not([type='checkbox']):not([type='radio'])")
+    count = inputs.count()
+
+    for i in range(count):
+        el = inputs.nth(i)
+        try:
+            if not el.is_visible() or not el.is_editable() or el.input_value().strip():
+                continue
+            # Never type into dropdowns/autocomplete pickers (e.g. "Are you Hispanic/Latino?") - leave those to you.
+            if (el.get_attribute("role") == "combobox"
+                    or (el.get_attribute("aria-autocomplete") or "") in ("list", "both")
+                    or el.get_attribute("list")):
+                continue
+
+            label_text = el.evaluate(
+                "e => [...(e.labels || [])].map(l => l.innerText).join(' ') + ' ' + "
+                "(e.getAttribute('aria-labelledby') || '').split(' ').map(id => "
+                "(document.getElementById(id) || {}).innerText || '').join(' ')"
+            )
+            attrs = " ".join([
+                el.get_attribute("name") or "",
+                el.get_attribute("id") or "",
+                el.get_attribute("placeholder") or "",
+                el.get_attribute("aria-label") or "",
+                el.get_attribute("autocomplete") or "",
+                el.get_attribute("type") or "",
+                label_text or "",
+            ]).lower()
+
+            if any(k in attrs for k in ("search", "keyword", "password", "captcha")):
+                continue
+
+            if re.search(r"\bname\b|^name|_name", attrs) and not any(
+                    k in attrs for k in ["first", "last", "given", "family", "surname", "company", "user", "file"]):
+                el.fill(CANDIDATE_PROFILE["full_name"])
+                fields_filled += 1
+                continue
+
+            for keywords, value in field_rules:
+                # keyword must start a word: "city" matches "current city" but not "ethnicity"
+                if value and any(re.search(r"(?<![a-z])" + re.escape(kw), attrs) for kw in keywords):
+                    if value == CANDIDATE_PROFILE["location"]:
+                        _fill_location(context, el, value)
+                    else:
+                        el.fill(value)
+                    fields_filled += 1
+                    break
+        except Exception:
+            continue
+
+    return cv_uploaded, fields_filled
+
+# --- Browser used for auto-fill --------------------------------------------
+# A dedicated, persistent Chrome profile: sign in to Google/LinkedIn once and it is remembered.
+# Uses your installed Google Chrome (Google blocks sign-in on Playwright's bundled test browser).
+BROWSER_PROFILE_DIR = os.path.abspath(os.environ.get("JOB_AGENT_BROWSER_PROFILE", ".browser_profile"))
+
+
+def _launch_persistent_browser(p):
+    kwargs = dict(
+        user_data_dir=BROWSER_PROFILE_DIR,
+        headless=False,
+        no_viewport=True,
+        args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+        ignore_default_args=["--enable-automation"],
+    )
+    try:
+        return p.chromium.launch_persistent_context(channel="chrome", **kwargs)
+    except Exception as e:
+        print(f"  [Browser] Google Chrome unavailable ({str(e).splitlines()[0][:100]}); using bundled Chromium.")
+        return p.chromium.launch_persistent_context(**kwargs)
+
+
+def open_in_default_browser(job_url: str, cv_path: str | None = None):
+    """No automation: open the job in your normal browser (already signed in) and show the CV in Finder."""
+    import webbrowser
+    webbrowser.open(job_url)
+    if cv_path and os.path.exists(cv_path):
+        subprocess.run(["open", "-R", cv_path], check=False)
+
+
+def _safe_fill(context, cv_path: str) -> tuple[bool, int]:
+    """Fill one page/frame; ignore frames that detach or close mid-way (ads, cookie banners, redirects)."""
+    try:
+        return _fill_matching_inputs(context, cv_path)
+    except Exception as e:
+        print(f"  [Autofill] Skipped a frame: {str(e).splitlines()[0][:120]}")
+        return False, 0
+
+
+APPLY_PATTERNS = [
+    r"easy apply",
+    r"apply on company (website|site)",
+    r"apply now",
+    r"apply for (this|the) (job|position|role)",
+    r"^\s*apply\s*$",
+    r"^\s*apply\b",
+]
+NEXT_PATTERN = re.compile(r"^\s*(next|continue|continue to next step|review|review your application|save and continue|proceed)\s*$", re.I)
+SUBMIT_PATTERN = re.compile(r"(submit( your)? application|^\s*submit\s*$|send application|^\s*finish\s*$)", re.I)
+LOGIN_HINTS = ("login", "signin", "sign-in", "authwall", "checkpoint", "/auth", "secure.indeed.com")
+SIGN_IN_WAIT_SECONDS = int(os.environ.get("SIGN_IN_WAIT_SECONDS", "240"))
+
+
+def _first_visible(page, role: str, pattern) -> object | None:
+    try:
+        loc = page.get_by_role(role, name=pattern)
+        for i in range(min(loc.count(), 10)):
+            el = loc.nth(i)
+            if el.is_visible():
+                return el
+    except Exception:
+        pass
+    return None
+
+
+def _find_apply_button(page):
+    for pat in APPLY_PATTERNS:
+        rx = re.compile(pat, re.I)
+        for role in ("button", "link"):
+            el = _first_visible(page, role, rx)
+            if el is not None:
+                return el
+    return None
+
+
+def _looks_like_login(page) -> bool:
+    url = (page.url or "").lower()
+    return any(h in url for h in LOGIN_HINTS)
+
+
+def _fill_everywhere(page, cv_path: str) -> tuple[bool, int]:
+    cv_uploaded, total = _safe_fill(page, cv_path)
+    if not page.is_closed():
+        for frame in list(page.frames):
+            if frame == page.main_frame or frame.is_detached():
+                continue
+            f_cv, f_count = _safe_fill(frame, cv_path)
+            cv_uploaded = cv_uploaded or f_cv
+            total += f_count
+    return cv_uploaded, total
+
+
+def _click_and_follow(context, page, el):
+    """Clicks an element; if it opens a new tab, returns that tab instead."""
+    before = set(context.pages)
+    el.click()
+    page.wait_for_timeout(3000)
+    new_pages = [pg for pg in context.pages if pg not in before and not pg.is_closed()]
+    if new_pages:
+        page = new_pages[-1]
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=30000)
+        except Exception:
+            pass
+        page.bring_to_front()
+        page.wait_for_timeout(2000)
+    return page
+
+
+def _highlight(el):
+    try:
+        el.evaluate("e => { e.scrollIntoView({block: 'center'}); e.style.outline = '4px solid #e11d48'; "
+                    "e.style.outlineOffset = '3px'; e.style.boxShadow = '0 0 0 8px rgba(225,29,72,.25)'; }")
+    except Exception:
+        pass
+
+
+def _page_signature(page) -> str:
+    try:
+        return page.evaluate("() => (document.querySelector('[role=dialog]') || document.body).innerText.slice(0, 4000)")
+    except Exception:
+        return ""
+
+
+CONFIRMATION_PATTERN = re.compile(
+    r"(application (was |has been )?(sent|submitted|received)|your application (was |has been )?(sent|submitted)|"
+    r"thank(s| you) for (applying|your application)|successfully (applied|submitted))", re.I)
+APPLICATIONS_LOG_FILE = "applications_log.json"
+
+
+def _empty_required_fields(page) -> list[str]:
+    """Labels of visible required fields that are still empty (inputs, textareas, selects, radio groups)."""
+    js = """() => {
+      const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+      const dialogs = [...document.querySelectorAll('[role=dialog], dialog')]
+        .filter(d => vis(d) && d.querySelector('input, textarea, select'));
+      const root = dialogs.length ? dialogs[dialogs.length - 1] : document;
+      const label = e => ((e.labels && e.labels[0] && e.labels[0].innerText)
+                          || (e.getAttribute('aria-labelledby') && (document.getElementById(
+                                e.getAttribute('aria-labelledby').split(' ')[0]) || {}).innerText)
+                          || e.getAttribute('aria-label') || e.name || e.id || e.type || '').trim().slice(0, 80);
+      const out = [];
+      const doneGroups = new Set();
+      for (const e of root.querySelectorAll('input, textarea, select')) {
+        const req = e.required || e.getAttribute('aria-required') === 'true';
+        if (!req || e.disabled) continue;
+        if (e.type === 'file') { if (!e.files || !e.files.length) out.push(label(e)); continue; }
+        if (e.type === 'hidden') continue;
+        if (e.type === 'radio' || e.type === 'checkbox') {
+          if (doneGroups.has(e.name)) continue;
+          doneGroups.add(e.name);
+          const group = e.name ? root.querySelectorAll(`input[name="${CSS.escape(e.name)}"]`) : [e];
+          if (![...group].some(r => r.checked)) {
+            const q = e.closest('.application-question, fieldset, [class*=question]') || e.closest('li');
+            out.push(((q && q.innerText) || label(e)).trim().split('\\n')[0].slice(0, 80));
+          }
+          continue;
+        }
+        if (e.getAttribute('role') === 'combobox') {
+          // Custom dropdowns keep the chosen answer a few levels above the <input>.
+          let c = e, chosen = '';
+          for (let i = 0; i < 4 && c && !chosen; i++) {
+            c = c.parentElement;
+            const ch = c && c.querySelector('[class*=single-value], [class*=singleValue], [class*=multi-value]');
+            chosen = ch ? ch.innerText.trim() : '';
+          }
+          if (!chosen) out.push(label(e));
+          continue;
+        }
+        if (!vis(e)) continue;
+        if (!String(e.value || '').trim()) out.push(label(e));
+      }
+      return [...new Set(out)];
+    }"""
+    try:
+        return page.evaluate(js)
+    except Exception:
+        return ["(could not check the form)"]
+
+
+def _log_application(job_url: str, cv_path: str, outcome: str, answers: list | None = None):
+    try:
+        entries = json.load(open(APPLICATIONS_LOG_FILE)) if os.path.exists(APPLICATIONS_LOG_FILE) else []
+    except (OSError, ValueError):
+        entries = []
+    entries.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "job_url": job_url,
+                    "cv": os.path.basename(cv_path), "outcome": outcome, "answers": answers or []})
+    with open(APPLICATIONS_LOG_FILE, "w") as f:
+        json.dump(entries, f, indent=2)
+
+
+# --- Screening questions -----------------------------------------------------
+def _ai_answer_questions(questions: list[dict], job: dict, cv_text: str) -> dict:
+    """One Gemini call for all open questions on a step. Returns {id: answer}. Never raises."""
+    if not gemini_available() or not questions:
+        return {}
+    cv_words = {w for w in re.findall(r"[a-z]{5,}", cv_text.lower())}
+
+    def shown_options(opts: list[str]) -> list[str]:
+        if len(opts) <= 30:
+            return opts
+        # Long lists (e.g. every university): show the ones related to the CV, plus "Other"-type options.
+        keep = [o for o in opts if cv_words & set(re.findall(r"[a-z]{5,}", o.lower()))
+                or re.search(r"other|not listed|prefer not|none", o, re.I)]
+        return keep[:40] or opts[:30]
+
+    listing = "\n".join(
+        f'- id {q["id"]} ({q["kind"]}{", options: " + " | ".join(shown_options(q["options"])) if q["options"] else ""}): {q["label"][:300]}'
+        for q in questions)
+    prompt = f"""You are filling in a job application for the candidate whose CV is below.
+Answer each application question. Rules:
+- Only state facts supported by the CV. Never invent experience, tools, certifications or numbers.
+- For questions with options, reply with the exact text of ONE option. If the CV doesn't support "Yes" for an
+  experience/skill question, pick the honest option (e.g. "No", "0", "Less than 1 year").
+- For "years of experience with X" free-text questions, answer a number backed by the CV (0 if none).
+- For open questions (motivation, "why us", "tell us about"), write 2-4 specific, sincere first-person sentences
+  linking the CV to this job. No clichés, no placeholders.
+- If a question can't be answered honestly from the CV, use null.
+Return ONLY JSON: {{"answers": {{"<id>": "<answer or null>", ...}}}}
+
+JOB: {job.get("title", "")} at {job.get("company", "")}
+JOB DESCRIPTION: {str(job.get("description", ""))[:2500]}
+CV: {cv_text[:5000]}
+
+QUESTIONS:
+{listing}
+"""
+    client = _get_client()
+    deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+    for model in GEMINI_MODELS:
+        if _model_cooldown.get(model, 0) > time.time():
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining < 3:
+            break
+        try:
+            resp = _call_with_deadline(
+                lambda: client.models.generate_content(model=model, contents=prompt,
+                                                       config={"response_mime_type": "application/json"}),
+                min(remaining, GEMINI_TIMEOUT_SECONDS))
+            data = json.loads((resp.text or "").strip().removeprefix("```json").removesuffix("```").strip())
+            answers = data.get("answers", data) if isinstance(data, dict) else {}
+            if isinstance(answers, list):  # some models return [{"id": .., "answer": ..}]
+                answers = {str(a.get("id")): a.get("answer") for a in answers if isinstance(a, dict)}
+            answers = {str(k): v for k, v in answers.items() if v not in (None, "", "null")}
+            if not answers:
+                print(f"  [Gemini] {model} gave no usable answers: {(resp.text or '')[:150]}")
+            return answers
+        except Exception as e:
+            code = getattr(e, "code", None)
+            print(f"  [Gemini] {model} (questions) failed: {code or type(e).__name__}")
+            if code == 404:
+                _model_cooldown[model] = time.time() + 24 * 3600
+            elif code in (429, 500, 503, 504) or isinstance(e, TimeoutError):
+                _model_cooldown[model] = time.time() + 180
+    return {}
+
+
+def _base_cv_text() -> str:
+    try:
+        return "\n".join(p.text for p in Document(BASE_CV_PATH).paragraphs if p.text.strip())
+    except Exception:
+        return ""
+
+
+def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = True, log=print) -> list[dict]:
+    """Answers the unanswered questions in one page/frame. Returns what was done for each question:
+    {"question", "answer", "source"} where source is "your profile", "AI", "template" or "left for you"."""
+    records = []
+    cv_text = _base_cv_text()
+    company = (job or {}).get("company", "")
+    open_qs = []
+    for q in screening.collect_questions(frame):
+        if q["filled"] or not q["label"].strip():
+            continue
+        answer, topic = screening.rule_answer(q["label"], profile, cv_text, company)
+        if topic == "source" and q["options"]:
+            answer = next((c for c in screening.source_candidates(answer, company)
+                           if screening.pick_option(q["options"], c)), None)
+        if topic == "university" and q["options"]:
+            p = {**screening.DEFAULT_PROFILE, **(profile or {})}
+            tries = [p["university"]] + [u.strip() for u in p["other_universities"].split(",") if u.strip()]
+            answer = next((u for u in tries if screening.pick_option(q["options"], u)), None) \
+                or next((o for o in q["options"] if re.search(r"other|not listed", o, re.I)), None)
+        if topic:
+            if answer and screening.apply_answer(frame, q, answer):
+                records.append({"question": q["label"][:150], "answer": answer, "source": f"your profile ({topic})"})
+            elif q["required"]:
+                records.append({"question": q["label"][:150], "answer": "", "source": "left for you"
+                                + ("" if answer else f" — add '{topic}' to your screening answers")})
+            continue
+        if not q["required"]:
+            continue  # optional and unknown: leave it
+        if screening.SENSITIVE.search(q["label"]):
+            records.append({"question": q["label"][:150], "answer": "", "source": "left for you (personal)"})
+            continue
+        open_qs.append(q)
+
+    if open_qs:
+        ai = _ai_answer_questions(open_qs, job or {}, cv_text) if use_ai else {}
+        for q in open_qs:
+            answer, source = ai.get(str(q["id"])), "AI"
+            if not answer and q["kind"] in ("text", "textarea"):
+                answer, source = screening.offline_answer(q["label"], job or {}), "template"
+            if answer and screening.apply_answer(frame, q, str(answer)):
+                records.append({"question": q["label"][:150], "answer": str(answer), "source": source})
+            else:
+                records.append({"question": q["label"][:150], "answer": "", "source": "left for you"})
+    for r in records:
+        log(f"  [Q] {r['source']:28} {r['question'][:60]} -> {str(r['answer'])[:50]}")
+    return records
+
+
+def _wait_for_content(page, form: bool = False):
+    """Waits for JavaScript-heavy pages (e.g. Ashby) to render buttons or form fields."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:
+        pass
+    selector = "input:not([type=hidden]), textarea" if form else "button, a, input:not([type=hidden])"
+    try:
+        page.wait_for_selector(selector, state="attached", timeout=10000)
+    except Exception:
+        pass
+    page.wait_for_timeout(1000)
+
+
+def _run_application_flow(context, page, job_url: str, cv_path: str, log=print, auto_submit: bool = False,
+                          job: dict | None = None, profile: dict | None = None,
+                          answer_questions: bool = False, use_ai: bool = True) -> dict:
+    """Opens the job, clicks Apply, fills each step and stops at the final Submit button.
+    With auto_submit=True it clicks Submit itself, but only when the CV is attached and no required field is empty."""
+    result = {"cv_uploaded": False, "fields_filled": 0, "steps": 0, "reached_submit": False,
+              "clicked_apply": False, "submitted": False, "manual_only": False, "status": "", "final_url": job_url,
+              "answers": []}
+    answered_labels = set()
+
+    def stop_if_restricted() -> bool:
+        if job_sources.is_manual_only(page.url):
+            result.update(manual_only=True, final_url=page.url,
+                          status="This job is on a site that doesn't allow bots (LinkedIn/Indeed etc.), "
+                                 "so it was opened in your normal browser to apply yourself.")
+            log(f"  [Apply] {result['status']}")
+            return True
+        return False
+
+    page.goto(job_url, timeout=60000, wait_until="domcontentloaded")
+    _wait_for_content(page)
+    if stop_if_restricted():  # e.g. an Adzuna link that redirects to Indeed
+        return result
+
+    # 1) Find the Apply button, waiting for you to sign in if the site asks.
+    apply_btn = _find_apply_button(page)
+    if apply_btn is None and _looks_like_login(page) or apply_btn is None and _first_visible(page, "button", re.compile(r"sign in|log in", re.I)):
+        log(f"  [Apply] Waiting up to {SIGN_IN_WAIT_SECONDS}s for you to sign in...")
+        deadline = time.monotonic() + SIGN_IN_WAIT_SECONDS
+        while apply_btn is None and time.monotonic() < deadline and not page.is_closed():
+            page.wait_for_timeout(2000)
+            if not _looks_like_login(page) and job_url.split("?")[0] not in page.url:
+                try:
+                    page.goto(job_url, timeout=60000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2000)
+                except Exception:
+                    pass
+            apply_btn = _find_apply_button(page)
+
+    # 2) Click Apply (up to 2 hops: job board -> company careers page -> its own Apply button).
+    for _ in range(2):
+        if apply_btn is None:
+            break
+        log(f"  [Apply] Clicking '{(apply_btn.inner_text() or '').strip()[:40]}'")
+        page = _click_and_follow(context, page, apply_btn)
+        result["clicked_apply"] = True
+        if stop_if_restricted():
+            return result
+        if page.locator("input:visible, textarea:visible").count() > 0 or page.locator("[role=dialog]").count() > 0:
+            break
+        apply_btn = _find_apply_button(page)
+
+    # 3) Fill the form, step by step, until the Submit button shows up.
+    _wait_for_content(page, form=True)
+    for step in range(12):
+        cv, filled = _fill_everywhere(page, cv_path)
+        result["cv_uploaded"] = result["cv_uploaded"] or cv
+        result["fields_filled"] += filled
+        if answer_questions:
+            for frame in [page.main_frame] + [f for f in page.frames if f != page.main_frame and not f.is_detached()]:
+                for rec in answer_screening_questions(frame, job or {}, profile or {}, use_ai=use_ai, log=log):
+                    if rec["question"] not in answered_labels or rec["answer"]:
+                        answered_labels.add(rec["question"])
+                        result["answers"] = [a for a in result["answers"] if a["question"] != rec["question"]] + [rec]
+
+        submit_btn = _first_visible(page, "button", SUBMIT_PATTERN)
+        if submit_btn is not None:
+            result["reached_submit"] = True
+            if auto_submit:
+                missing = _empty_required_fields(page)
+                if not result["cv_uploaded"]:
+                    result["status"] = "Not auto-submitted: no CV was attached. Check and submit it yourself."
+                elif missing:
+                    result["status"] = ("Not auto-submitted: these required fields are empty: "
+                                        + ", ".join(missing[:5]) + ". Fill them and submit yourself.")
+                elif not submit_btn.is_enabled():
+                    result["status"] = "Not auto-submitted: the Submit button is disabled. Check the form."
+                else:
+                    log("  [Apply] Auto-submitting...")
+                    submit_btn.click()
+                    page.wait_for_timeout(4000)
+                    try:
+                        body = page.inner_text("body")[:20000]
+                    except Exception:
+                        body = ""
+                    still_there = _first_visible(page, "button", SUBMIT_PATTERN) is not None
+                    if CONFIRMATION_PATTERN.search(body) or not still_there:
+                        result["submitted"] = True
+                        result["status"] = ("Submitted ✅ (the site confirmed it)." if CONFIRMATION_PATTERN.search(body)
+                                            else "Submitted (no confirmation message seen — check your email).")
+                    else:
+                        result["status"] = "Clicked Submit, but the form is still showing. Check the window for errors."
+            if not result["submitted"]:
+                _highlight(_first_visible(page, "button", SUBMIT_PATTERN) or submit_btn)
+            break
+
+        next_btn = _first_visible(page, "button", NEXT_PATTERN)
+        if next_btn is None or not next_btn.is_enabled():
+            break
+        before = _page_signature(page)
+        next_btn.click()
+        page.wait_for_timeout(1800)
+        result["steps"] += 1
+        if _page_signature(page) == before:
+            result["steps"] -= 1  # the click didn't move to a new step
+            _highlight(next_btn)
+            result["status"] = "A step needs your answer (a required question the agent can't fill)."
+            break
+
+    result["final_url"] = page.url
+    if result["answers"]:
+        still_missing = [m.lower() for m in _empty_required_fields(page)]
+        def still_empty(question: str) -> bool:
+            ql = question.lower()[:40]
+            return any(ql in m or m[:40] in question.lower() for m in still_missing)
+        result["answers"] = [a for a in result["answers"] if a["answer"] or still_empty(a["question"])]
+    if result["status"]:
+        pass
+    elif result["reached_submit"]:
+        result["status"] = "Reached the final step. Check everything, then click the highlighted Submit button."
+    elif not result["clicked_apply"]:
+        result["status"] = ("Couldn't find an Apply button (the job may be closed, or the site needs you to sign in). "
+                            "Click Apply yourself in the open window.")
+    elif not result["status"]:
+        result["status"] = "Filled what it could. Finish the remaining fields and submit in the open window."
+    log(f"  [Apply] {result['status']}")
+    return result
+
+
+def auto_fill_application(job_url: str, cv_path: str, wait_for_user: bool = True, auto_submit: bool = False,
+                          job: dict | None = None, profile: dict | None = None,
+                          answer_questions: bool = False, use_ai: bool = True) -> dict:
+    """Opens the job in Chrome, clicks Apply, uploads the CV, fills contact fields and steps through the
+    form, stopping at the final Submit button so you can check and submit it yourself.
+    Never raises if the browser/page is closed. Waits until you quit the browser window."""
+    result = {"cv_uploaded": False, "fields_filled": 0, "steps": 0, "reached_submit": False,
+              "clicked_apply": False, "submitted": False, "manual_only": False, "status": "", "error": None,
+              "answers": []}
+    if job_sources.is_manual_only(job_url):
+        open_in_default_browser(job_url, cv_path)
+        result.update(manual_only=True, status="LinkedIn/Indeed job: opened in your normal browser and showed the "
+                                               "tailored CV in Finder. Apply there yourself.")
+        _log_application(job_url, cv_path, "manual - opened in normal browser")
+        return result
+    print(f"\nLaunching browser for: {job_url}")
+    try:
+        with sync_playwright() as p:
+            browser = _launch_persistent_browser(p)
+            try:
+                page = browser.pages[0] if browser.pages else browser.new_page()
+                try:
+                    result.update(_run_application_flow(browser, page, job_url, cv_path, auto_submit=auto_submit,
+                                                        job=job, profile=profile,
+                                                        answer_questions=answer_questions, use_ai=use_ai))
+                except Exception as e:
+                    result["error"] = str(e).splitlines()[0][:200]
+                    print(f"  [Autofill] Stopped early: {result['error']}")
+                print(f"CV uploaded: {result['cv_uploaded']} | fields filled: {result['fields_filled']} | "
+                      f"steps: {result['steps']}. Tailored CV: {cv_path}")
+
+                if result["manual_only"]:
+                    browser.close()
+                    open_in_default_browser(result["final_url"], cv_path)
+                    _log_application(job_url, cv_path, "manual - redirected to " + result["final_url"][:80])
+                    return result
+                _log_application(job_url, cv_path, "submitted" if result["submitted"] else
+                                 ("error: " + result["error"]) if result["error"] else "prepared - submit manually",
+                                 result.get("answers"))
+                if result["submitted"]:
+                    print("Application submitted. Closing the browser in 5 seconds...")
+                    try:
+                        browser.pages[-1].wait_for_timeout(5000)
+                    except Exception:
+                        pass
+                elif wait_for_user:
+                    print("\nCheck the application in the browser and submit it yourself. "
+                          "Quit the browser window (Cmd+Q) when you're done.")
+                    try:
+                        browser.wait_for_event("close", timeout=0)  # 0 = wait indefinitely
+                    except Exception:
+                        pass  # browser closed or crashed - that's fine
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as e:
+        msg = str(e).splitlines()[0][:200]
+        print(f"  [Autofill] Stopped early: {msg}")
+        result["error"] = msg
+    return result
+
+def run_agent():
+    ensure_base_cv_exists()
+    notify_only = "--notify-only" in sys.argv
+    pending_jobs = scrape_and_queue_new_roles()
+    
+    if not pending_jobs:
+        print("\nNo pending or new matching jobs found.")
+        return
+
+    if notify_only:
+        print(f"\nQueue updated: {len(pending_jobs)} job(s) waiting in {PENDING_JOBS_FILE}.")
+        return
+
+    seen_urls = load_seen_jobs()
+    remaining_pending = list(pending_jobs)
+
+    for idx, job in enumerate(pending_jobs):
+        print("=" * 60)
+        print(f"[{idx + 1}/{len(pending_jobs)}] {job['title']} | {job['company']}")
+        print(f"Region:   {job['search_region']} ({job['location']})")
+        print(f"Category: {job['target_category']}")
+        print(f"Link:     {job['job_url']}")
+        print("=" * 60)
+
+        approval = input("Approve to tailor CV and open application? (y/n/skip/quit): ").strip().lower()
+        
+        if approval == "quit":
+            break
+        elif approval == "skip":
+            continue
+        elif approval in ("y", "n"):
+            if approval == "y":
+                print("Tailoring CV...")
+                tailored_path = tailor_cv(
+                    job["title"],
+                    job["company"],
+                    job.get("description", "")
+                )
+                print(f"CV tailored via: {LAST_TAILOR_SOURCE}")
+                res = auto_fill_application(job.get("apply_url") or job["job_url"], tailored_path)
+                record_application(job, tailored_path, "Applied" if res.get("submitted") else "To confirm",
+                                   res.get("status", ""))
+            
+            seen_urls.add(job["job_url"])
+            save_seen_jobs(seen_urls)
+            remaining_pending = [j for j in remaining_pending if j["job_url"] != job["job_url"]]
+            save_pending_jobs(remaining_pending)
+
+if __name__ == "__main__":
+    run_agent()

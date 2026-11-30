@@ -1,0 +1,469 @@
+import os
+import subprocess
+import streamlit as st
+import job_agent
+import job_sources
+import screening
+
+st.set_page_config(page_title="Job Finder Agent", page_icon="🛡️", layout="wide")
+
+# Ensure base_cv.docx exists on startup
+if hasattr(job_agent, "ensure_base_cv_exists"):
+    job_agent.ensure_base_cv_exists()
+
+PREVIEW_DIR = "previews"
+settings = job_agent.load_app_settings()
+preview_confirmed = settings.get("cv_preview_confirmed", False)
+
+st.title("🛡️ InfoSec & Mobile AppSec Job Agent")
+st.caption(f"Candidate: {job_agent.CANDIDATE_PROFILE['full_name'] or '(fill in profile.json)'} | Jobs from all companies via public job APIs "
+           "(Himalayas, Remotive, Jobicy, Arbeitnow, Jooble, Adzuna) plus any company boards you add — "
+           "no LinkedIn/Indeed scraping")
+
+# --- Sidebar Controls ---
+with st.sidebar:
+    st.header("Actions & Filters")
+    if st.button("🔄 Find New Jobs Now", width="stretch"):
+        with st.spinner("Searching job APIs (all companies)..."):
+            before = len(job_agent.load_pending_jobs())
+            job_agent.scrape_and_queue_new_roles(force=True)
+            st.session_state["found_msg"] = f"Found {len(job_agent.load_pending_jobs()) - before} new job(s)."
+        st.rerun()
+    if st.session_state.get("found_msg"):
+        st.success(st.session_state.pop("found_msg"))
+
+    if st.button("👀 Preview a Demo CV", width="stretch"):
+        st.session_state["show_demo"] = True
+
+    prefs = {**job_sources.DEFAULT_PREFS, **settings.get("job_prefs", {})}
+    with st.expander("🎯 Job preferences", expanded=not settings.get("job_prefs")):
+        with st.form("prefs_form"):
+            tracks_text = st.text_area(
+                "Kinds of jobs I want — one per line as `Name: keyword, keyword`",
+                "\n".join(f"{t['name']}: {', '.join(t['keywords'])}" for t in prefs["tracks"]),
+                height=150,
+                help="A job is shown if its title contains any keyword. The name becomes its Category. "
+                     "Example: `iOS Developer: ios, swift, swiftui`",
+            )
+            use_role_words = st.checkbox("Title must also contain a role word", bool(prefs["role_words"]))
+            role_words = st.text_input("Role words (comma separated)",
+                                       ", ".join(prefs["role_words"] or job_sources.DEFAULT_PREFS["role_words"]))
+            exclude = st.text_area("Skip titles containing (comma separated)", ", ".join(prefs["exclude"]),
+                                   height=90, help="Remove 'senior', 'lead' etc. here if you want senior roles.")
+            regions = st.multiselect("Countries / regions", job_sources.ALL_REGIONS,
+                                     [r for r in prefs["regions"] if r in job_sources.ALL_REGIONS])
+            include_remote = st.checkbox("Also include fully remote jobs (no country given)", prefs["include_remote"])
+            max_age = st.slider("Only jobs posted in the last … days", 1, 60, int(prefs["max_age_days"]))
+            queries = st.text_area("Adzuna search phrases (one per line)", "\n".join(prefs["adzuna_queries"]),
+                                   height=80)
+            c1, c2 = st.columns(2)
+            save_prefs = c1.form_submit_button("Save", type="primary", width="stretch")
+            reset_prefs = c2.form_submit_button("Reset", width="stretch")
+        if save_prefs:
+            tracks = []
+            for line in tracks_text.splitlines():
+                if not line.strip():
+                    continue
+                name, _, kws = line.partition(":")
+                words = [w.strip() for w in (kws or name).split(",") if w.strip()]
+                tracks.append({"name": name.strip(), "keywords": words})
+            if not tracks or not regions and not include_remote:
+                st.error("Add at least one kind of job and one country (or remote).")
+            else:
+                settings["job_prefs"] = {
+                    "tracks": tracks,
+                    "role_words": [w.strip() for w in role_words.split(",") if w.strip()] if use_role_words else [],
+                    "exclude": [w.strip() for w in exclude.split(",") if w.strip()],
+                    "regions": regions, "include_remote": include_remote, "max_age_days": max_age,
+                    "adzuna_queries": [q.strip() for q in queries.splitlines() if q.strip()],
+                }
+                job_agent.save_app_settings(settings)
+                st.session_state["prefs_saved"] = True
+                st.rerun()
+        if reset_prefs:
+            settings.pop("job_prefs", None)
+            job_agent.save_app_settings(settings)
+            st.rerun()
+        if st.session_state.pop("prefs_saved", False):
+            st.success("Saved. Click **Find New Jobs Now** to search with them.")
+        queued = job_agent.load_pending_jobs()
+        stale = [j for j in queued if not job_agent.job_matches_preferences(j, settings.get("job_prefs"))]
+        if stale and st.button(f"🧹 Remove {len(stale)} queued job(s) that don't match", width="stretch"):
+            stale_urls = {j["job_url"] for j in stale}
+            job_agent.save_pending_jobs([j for j in queued if j["job_url"] not in stale_urls])
+            st.rerun()
+
+    with st.expander("⚙️ Job sources"):
+        st.markdown("**Search all companies** — tick the sources to use:")
+        current = {**job_sources.DEFAULT_SOURCES, **settings.get("sources", {})}
+        chosen = {k: st.checkbox(label, current[k], key=f"src_{k}") for k, label in job_sources.SOURCE_LABELS.items()}
+        st.markdown("**Free API keys** (optional — add more countries, incl. Sri Lanka via Jooble)")
+        jb_key = st.text_input("Jooble API key — [get one](https://jooble.org/api/about)",
+                               value=settings.get("jooble_api_key", ""), type="password")
+        az_id = st.text_input("Adzuna App ID — [get one](https://developer.adzuna.com/)",
+                              value=settings.get("adzuna_app_id", ""))
+        az_key = st.text_input("Adzuna App Key", value=settings.get("adzuna_app_key", ""), type="password")
+        boards = settings.get("boards") or job_sources.DEFAULT_BOARDS
+        st.markdown("**Extra companies to watch** (optional, one per line — the name in the company's "
+                    "Greenhouse/Lever/Ashby careers URL)")
+        gh = st.text_area("Greenhouse", "\n".join(boards.get("greenhouse", [])), height=100)
+        lv = st.text_area("Lever", "\n".join(boards.get("lever", [])), height=60)
+        ab = st.text_area("Ashby", "\n".join(boards.get("ashby", [])), height=80)
+        if st.button("Save sources", width="stretch"):
+            settings["sources"] = chosen
+            settings["jooble_api_key"] = jb_key.strip()
+            settings["adzuna_app_id"], settings["adzuna_app_key"] = az_id.strip(), az_key.strip()
+            settings["boards"] = {k: [n.strip() for n in v.splitlines() if n.strip()]
+                                  for k, v in (("greenhouse", gh), ("lever", lv), ("ashby", ab))}
+            job_agent.save_app_settings(settings)
+            st.success("Saved.")
+        if not jb_key:
+            st.caption("Without a Jooble key, Sri Lanka jobs only come from remote jobs open to Sri Lanka.")
+
+    st.divider()
+    browser_mode = st.radio(
+        "When approving a job",
+        ["Auto-fill in Chrome", "Open in my normal browser"],
+        help="Auto-fill uses Google Chrome with its own saved profile: sign in to Google once and it is remembered. "
+             "'Normal browser' opens the job in your everyday browser (already signed in) and shows the CV in Finder, without auto-fill.",
+    )
+
+    auto_submit = st.toggle(
+        "Auto-submit applications",
+        value=settings.get("auto_submit", False),
+        disabled=browser_mode != "Auto-fill in Chrome",
+        help="Clicks the final Submit button for you, but only when your CV is attached and every required "
+             "field is filled. Otherwise it stops and leaves the window open for you.",
+    )
+    if auto_submit != settings.get("auto_submit", False):
+        settings["auto_submit"] = auto_submit
+        job_agent.save_app_settings(settings)
+    if auto_submit:
+        st.caption("⚠️ Submissions can't be undone. LinkedIn/Indeed don't allow automated applying, "
+                   "so use this sparingly to avoid account limits.")
+
+    answer_questions = st.toggle(
+        "Auto-answer screening questions",
+        value=settings.get("answer_questions", True),
+        help="Answers from your saved screening answers below; AI writes only open questions "
+             "(e.g. 'Why this company?'). Visa, salary, location and similar questions are never guessed.",
+    )
+    if answer_questions != settings.get("answer_questions", True):
+        settings["answer_questions"] = answer_questions
+        job_agent.save_app_settings(settings)
+
+    profile = {**screening.DEFAULT_PROFILE, **settings.get("screening_profile", {})}
+    blanks = [k for k in ("work_authorized", "needs_sponsorship", "willing_to_relocate", "salary_expectation",
+                          "notice_period") if not profile.get(k)]
+    with st.expander("📝 Screening answers" + (f" — {len(blanks)} to fill in" if blanks else " ✓")):
+        st.caption("Used for questions only you can answer. Leave blank = the agent leaves that question for you.")
+        yn = ["", "Yes", "No"]
+        with st.form("screening_form"):
+            new = dict(profile)
+            new["work_authorized"] = st.selectbox(
+                "Already allowed to work in the job's country without a visa?", yn, yn.index(profile["work_authorized"]))
+            new["needs_sponsorship"] = st.selectbox(
+                "Need visa sponsorship (now or in future)?", yn, yn.index(profile["needs_sponsorship"]))
+            new["willing_to_relocate"] = st.selectbox(
+                "Willing to relocate?", yn, yn.index(profile["willing_to_relocate"]))
+            new["salary_expectation"] = st.text_input("Salary expectation (text)", profile["salary_expectation"],
+                                                      placeholder="e.g. USD 70,000 per year")
+            c1, c2 = st.columns(2)
+            new["salary_min"] = c1.text_input("Salary min (number)", profile["salary_min"], placeholder="65000")
+            new["salary_max"] = c2.text_input("Salary max (number)", profile["salary_max"], placeholder="80000")
+            new["notice_period"] = st.text_input("Notice period / earliest start", profile["notice_period"],
+                                                 placeholder="e.g. 1 month")
+            new["years_experience"] = st.text_input("Years of professional experience", profile["years_experience"])
+            new["current_title"] = st.text_input("Current job title", profile["current_title"])
+            new["current_company"] = st.text_input("Current company", profile["current_company"])
+            c3, c4 = st.columns(2)
+            new["city"] = c3.text_input("City", profile["city"])
+            new["country"] = c4.text_input("Country", profile["country"])
+            new["university"] = st.text_input("Current / last university", profile["university"])
+            new["field_of_study"] = st.text_input("Field of study", profile["field_of_study"])
+            new["highest_education"] = st.text_input("Highest education", profile["highest_education"])
+            new["languages"] = st.text_input("Languages (comma separated)", profile["languages"],
+                                             placeholder="e.g. English, Tamil")
+            new["how_heard"] = st.text_input("How you found the job", profile["how_heard"])
+            new["over_18"] = st.selectbox("Over 18?", yn, yn.index(profile["over_18"]))
+            new["eeo_decline"] = st.checkbox("Decline diversity questions (gender, ethnicity, veteran, disability)",
+                                             profile["eeo_decline"])
+            if st.form_submit_button("Save answers", width="stretch"):
+                settings["screening_profile"] = new
+                job_agent.save_app_settings(settings)
+                st.success("Saved.")
+                st.rerun()
+
+    st.divider()
+    ai_ready = job_agent.gemini_available()
+    use_ai = st.toggle(
+        "Use Gemini AI for CV tailoring",
+        value=ai_ready,
+        disabled=not ai_ready,
+        help="Optional. Without Gemini (or when it's overloaded) an offline keyword-based tailoring is used.",
+    )
+    if not ai_ready:
+        st.caption("Gemini not configured — using offline CV tailoring.")
+
+    always_preview = st.checkbox(
+        "Always preview the CV before applying",
+        value=not preview_confirmed,
+        help="On the first application the CV is always shown for review. Tick this to keep reviewing every time.",
+    )
+
+    st.divider()
+    pending_jobs = job_agent.load_pending_jobs()
+    seen_urls = job_agent.load_seen_jobs()
+
+    regions = ["All"] + sorted({j.get("search_region", "N/A") for j in pending_jobs})
+    sources = ["All"] + sorted({j.get("source", "LinkedIn/Indeed (scraped)") for j in pending_jobs})
+    categories = ["All"] + sorted({j.get("target_category", "N/A") for j in pending_jobs})
+
+    selected_region = st.selectbox("Filter by Region", regions)
+    selected_category = st.selectbox("Filter by Category", categories)
+    selected_source = st.selectbox("Filter by Source", sources)
+
+    st.divider()
+    st.metric("Pending Review", len(pending_jobs))
+    st.metric("Reviewed / Archived", len(seen_urls))
+
+
+# --- Helpers ---
+def make_cv(title: str, company: str, description: str, output_dir: str = ".") -> str:
+    with st.spinner("Tailoring your CV..."):
+        path = job_agent.tailor_cv(title, company, description, use_ai=use_ai, output_dir=output_dir)
+    source = job_agent.LAST_TAILOR_SOURCE or "offline"
+    if use_ai and source == "offline":
+        st.warning("Gemini is busy or unavailable right now — used offline tailoring instead.")
+    st.session_state["cv_source"] = source
+    return path
+
+
+def show_cv(path: str, key: str):
+    """Renders the CV text on the page with a download button."""
+    source = st.session_state.get("cv_source", "")
+    st.caption(f"Tailored via **{source}** · `{os.path.abspath(path)}`")
+    with st.container(border=True, height=520):
+        for text, is_heading in job_agent.read_cv_paragraphs(path):
+            if is_heading:
+                st.markdown(f"#### {text}")
+            else:
+                st.markdown(text.replace("\t", " ").replace("\n", "  \n"))
+    c1, c2 = st.columns(2)
+    with open(path, "rb") as f:
+        c1.download_button("⬇️ Download .docx", f.read(), file_name=os.path.basename(path),
+                           key=f"dl_{key}", width="stretch")
+    if c2.button("📂 Open in Word / Pages", key=f"open_{key}", width="stretch"):
+        subprocess.run(["open", os.path.abspath(path)], check=False)
+
+
+def remove_from_queue(job: dict):
+    seen_urls.add(job["job_url"])
+    job_agent.save_seen_jobs(seen_urls)
+    updated_pending = [j for j in pending_jobs if j["job_url"] != job["job_url"]]
+    job_agent.save_pending_jobs(updated_pending)
+
+
+def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
+    if tailored_path is None:
+        tailored_path = make_cv(job["title"], job["company"], job.get("description", ""))
+    st.success(f"Tailored CV ready: `{tailored_path}`")
+    remove_from_queue(job)
+    url = job.get("apply_url") or job["job_url"]
+
+    if browser_mode == "Open in my normal browser" or job_sources.is_manual_only(url):
+        job_agent.open_in_default_browser(url, tailored_path)
+        job_agent.record_application(job, tailored_path, "To confirm", "Opened in normal browser")
+        st.info("Opened the job in your normal browser and showed the tailored CV in Finder. "
+                "Click Apply there and attach the CV. Then mark it **Applied** in 📋 My applications.")
+    else:
+        st.info("Opening Chrome: it clicks **Apply**, uploads your CV, fills your details and steps through the form. "
+                "If the site asks you to **sign in**, do it in that window and the agent continues by itself. "
+                + ("With **auto-submit on**, it submits when every required field is filled and closes the window; "
+                   "otherwise it stops so you can finish. "
+                   if auto_submit else
+                   "It stops at the final **Submit** button (highlighted in red) so you can check and submit. ")
+                + "If the window stays open, **quit it (⌘Q)** when you're done to return here.")
+        with st.spinner("Waiting for you to finish in the browser window..."):
+            fill = job_agent.auto_fill_application(url, tailored_path, auto_submit=auto_submit, job=job,
+                                                  profile=profile, answer_questions=answer_questions,
+                                                  use_ai=use_ai)
+        job_agent.record_application(job, tailored_path, "Applied" if fill.get("submitted") else "To confirm",
+                                     fill.get("status") or fill.get("error") or "")
+        if fill["manual_only"]:
+            st.info(fill["status"])
+        elif fill["error"]:
+            st.warning(f"The browser closed before auto-fill finished ({fill['error']}). "
+                       f"Your tailored CV is still saved at `{tailored_path}`.")
+        else:
+            summary = (f"Clicked Apply: {'yes' if fill['clicked_apply'] else 'no'} · CV uploaded: "
+                       f"{'yes' if fill['cv_uploaded'] else 'no'} · fields filled: {fill['fields_filled']} · "
+                       f"steps completed: {fill['steps']}")
+            ok = fill["submitted"] or (fill["reached_submit"] and not auto_submit)
+            (st.success if ok else st.warning)(f"{fill['status']}  \n{summary}")
+        if fill.get("answers"):
+            st.markdown("**Screening questions**")
+            st.dataframe(
+                [{"Question": a["question"], "Answer": a["answer"] or "—", "From": a["source"]} for a in fill["answers"]],
+                width="stretch", hide_index=True)
+    if st.button("Continue", key=f"continue_{idx}"):
+        st.rerun()
+
+
+# --- Demo CV preview ---
+if st.session_state.get("show_demo") or not preview_confirmed:
+    with st.expander("👀 Demo CV preview — check how your tailored CV will look",
+                     expanded=bool(st.session_state.get("show_demo"))):
+        demo = job_agent.DEMO_JOB
+        st.markdown(f"Sample job: **{demo['title']} at {demo['company']}**")
+        st.caption(demo["description"])
+        if st.button("Generate demo CV", type="primary", key="gen_demo"):
+            st.session_state["demo_path"] = make_cv(demo["title"], demo["company"], demo["description"], PREVIEW_DIR)
+        if st.session_state.get("demo_path") and os.path.exists(st.session_state["demo_path"]):
+            show_cv(st.session_state["demo_path"], "demo")
+            if st.button("Close preview", key="close_demo"):
+                st.session_state["show_demo"] = False
+                st.session_state.pop("demo_path", None)
+                st.rerun()
+
+# --- Tabs ---
+tracker = job_agent.load_tracker()
+tracker_keys = {job_agent.job_key(e["company"], e["title"]) for e in tracker}
+tab_new, tab_apps = st.tabs(["📥 New jobs", f"📋 My applications ({len(tracker)})"])
+
+with tab_apps:
+    if tracker:
+        counts = {s_: sum(1 for e in tracker if e["status"] == s_) for s_ in job_agent.STATUSES}
+        cols = st.columns(5)
+        for col, name in zip(cols, ["To confirm", "Applied", "Interviewing", "Offer", "Rejected"]):
+            col.metric(name, counts[name])
+        if counts["To confirm"]:
+            st.info(f"{counts['To confirm']} application(s) are **To confirm**: you were taken to the form but "
+                    "didn't submit through the agent. Set them to **Applied** once you've submitted, "
+                    "or **Not applied**.")
+        import pandas as pd
+        df = pd.DataFrame([{"Date": e["date"], "Company": e["company"], "Role": e["title"],
+                            "Status": e["status"], "Notes": e.get("notes", ""), "Link": e["job_url"],
+                            "Location": e.get("location", ""), "CV": e.get("cv", "")}
+                           for e in reversed(tracker)])
+        edited = st.data_editor(
+            df, hide_index=True, width="stretch", num_rows="fixed", key="tracker_editor",
+            disabled=["Date", "Company", "Role", "Link", "Location", "CV"],
+            column_config={
+                "Status": st.column_config.SelectboxColumn(options=job_agent.STATUSES, required=True),
+                "Link": st.column_config.LinkColumn(display_text="open"),
+                "Notes": st.column_config.TextColumn(width="medium"),
+            })
+        if st.button("💾 Save changes", key="save_tracker"):
+            by_url = {r["Link"]: r for r in edited.to_dict("records")}
+            for e in tracker:
+                r = by_url.get(e["job_url"])
+                if r:
+                    e["status"], e["notes"] = r["Status"], r["Notes"] or ""
+            job_agent.save_tracker(tracker)
+            st.success("Saved.")
+            st.rerun()
+    else:
+        st.info("No applications yet. Approve a job in **📥 New jobs** and it will appear here.")
+
+    with st.expander("➕ Add a job I applied to elsewhere (e.g. LinkedIn)"):
+        with st.form("add_application", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            m_company = c1.text_input("Company")
+            m_title = c2.text_input("Role")
+            m_link = st.text_input("Link (optional)")
+            m_status = st.selectbox("Status", job_agent.STATUSES, index=1)
+            if st.form_submit_button("Add"):
+                if m_company.strip() and m_title.strip():
+                    job_agent.record_application(
+                        {"company": m_company.strip(), "title": m_title.strip(),
+                         "job_url": m_link.strip() or f"manual:{m_company.strip()}|{m_title.strip()}",
+                         "source": "Added by you"}, "", m_status, "Added manually")
+                    st.rerun()
+                else:
+                    st.error("Company and role are needed.")
+    st.caption("Jobs in this list, and jobs you dismiss, never show up again in 📥 New jobs — "
+               "even when another site lists the same job.")
+
+with tab_new:
+    # --- Filter Jobs ---
+    filtered_jobs = [
+        j for j in pending_jobs
+        if job_agent.job_key(j.get("company", ""), j.get("title", "")) not in tracker_keys
+        and (selected_region == "All" or j.get("search_region") == selected_region)
+        and (selected_category == "All" or j.get("target_category") == selected_category)
+        and (selected_source == "All" or j.get("source", "LinkedIn/Indeed (scraped)") == selected_source)
+    ]
+
+    if not filtered_jobs:
+        st.info("No pending jobs match your current filters. Click **Find New Jobs Now** in the sidebar or wait for the next background check.")
+        st.stop()
+
+    # --- Job Cards ---
+    for idx, job in enumerate(filtered_jobs):
+        with st.container(border=True):
+            col1, col2 = st.columns([3, 1])
+
+            with col1:
+                st.subheader(f"{job['title']} — {job['company']}")
+                st.markdown(
+                    f"**Region:** `{job.get('search_region', 'N/A')}` ({job.get('location', 'N/A')}) &nbsp;|&nbsp; "
+                    f"**Track:** `{job.get('target_category', 'N/A')}`"
+                )
+                manual = job_sources.is_manual_only(job.get("apply_url") or job["job_url"])
+                badge = ("👤 Apply yourself — LinkedIn/Indeed don't allow bots" if manual else
+                         "🤖 Agent can auto-fill" + (" & submit" if auto_submit else ""))
+                st.markdown(f"**Source:** `{job.get('source', 'LinkedIn/Indeed (scraped)')}` &nbsp;|&nbsp; {badge}")
+                st.markdown(f"[🔗 Open Original Job Posting]({job['job_url']})")
+
+                with st.expander("View Job Description"):
+                    desc = job.get("description", "").strip()
+                    st.write(desc if desc and desc != "nan" else "No description text scraped for this listing.")
+
+            with col2:
+                st.write("")
+                approve_clicked = st.button(
+                    "✅ Approve & Apply",
+                    key=f"approve_{idx}_{job['job_url']}",
+                    type="primary",
+                    width="stretch"
+                )
+                dismiss_clicked = st.button(
+                    "❌ Dismiss",
+                    key=f"dismiss_{idx}_{job['job_url']}",
+                    width="stretch"
+                )
+
+            previewing = st.session_state.get("preview_job") == job["job_url"]
+
+            if approve_clicked:
+                if always_preview:
+                    # Review step: build the CV and show it before anything is opened or submitted.
+                    st.session_state["preview_job"] = job["job_url"]
+                    st.session_state["preview_path"] = make_cv(
+                        job["title"], job["company"], job.get("description", ""))
+                    previewing = True
+                else:
+                    apply_to_job(job, idx)
+
+            if previewing and st.session_state.get("preview_path") and os.path.exists(st.session_state["preview_path"]):
+                st.markdown("### Review your tailored CV")
+                show_cv(st.session_state["preview_path"], f"job_{idx}")
+                ok_col, cancel_col = st.columns(2)
+                looks_good = ok_col.button("👍 Looks good — apply", key=f"confirm_{idx}",
+                                           type="primary", width="stretch")
+                if cancel_col.button("✖ Cancel", key=f"cancel_{idx}", width="stretch"):
+                    st.session_state.pop("preview_job", None)
+                    st.session_state.pop("preview_path", None)
+                    st.rerun()
+                if looks_good:
+                    path = st.session_state.pop("preview_path")
+                    st.session_state.pop("preview_job", None)
+                    if not preview_confirmed:
+                        settings["cv_preview_confirmed"] = True
+                        job_agent.save_app_settings(settings)
+                    apply_to_job(job, idx, tailored_path=path)
+
+            if dismiss_clicked:
+                remove_from_queue(job)
+                st.rerun()

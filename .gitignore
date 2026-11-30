@@ -1,0 +1,30 @@
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Saved browser logins & cookies (Google/LinkedIn sessions) ---
+.browser_profile/
+
+# --- Personal data: your details, settings (screening answers, API keys), CVs, job queue, application history ---
+profile.json
+app_settings.json
+applications.json
+applications_log.json
+pending_jobs.json
+pending_jobs.backup.json
+seen_jobs.json
+.source_cache.json
+base_cv.docx
+CV_*.docx
+previews/
+
+# --- Logs ---
+*.log
+
+# --- Python / OS ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
