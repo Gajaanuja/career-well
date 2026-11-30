@@ -202,6 +202,12 @@ with st.sidebar:
                                              placeholder="e.g. English, Tamil")
             new["how_heard"] = st.text_input("How you found the job", profile["how_heard"])
             new["over_18"] = st.selectbox("Over 18?", yn, yn.index(profile["over_18"]))
+            c5, c6 = st.columns(2)
+            new["has_security_clearance"] = c5.selectbox(
+                "Hold an active security clearance?", yn, yn.index(profile["has_security_clearance"]))
+            new["clearance_eligible"] = c6.selectbox(
+                "Eligible to get one?", yn, yn.index(profile["clearance_eligible"]),
+                help="US government clearances usually require US citizenship.")
             new["eeo_decline"] = st.checkbox("Decline diversity questions (gender, ethnicity, veteran, disability)",
                                              profile["eeo_decline"])
             if st.form_submit_button("Save answers", width="stretch"):

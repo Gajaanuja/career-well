@@ -29,6 +29,8 @@ DEFAULT_PROFILE = {
     "other_universities": "",
     "field_of_study": "",
     "over_18": "",
+    "has_security_clearance": "",  # "Yes"/"No": hold an active (US) government security clearance?
+    "clearance_eligible": "",      # "Yes"/"No": eligible to obtain one (usually needs US citizenship)?
     "languages": "",              # comma separated, e.g. "English, Tamil"
     "how_heard": "Company website",
     "eeo_decline": True,
@@ -116,6 +118,10 @@ def rule_answer(label: str, profile: dict, cv_text: str = "", company: str = "")
 
     if re.search(r"gender|race|ethnic|hispanic|latino|veteran|disabilit|sexual orientation|transgender|pronoun", q):
         return ("decline" if p.get("eeo_decline", True) else None), "diversity"
+    if "clearance" in q:
+        if re.search(r"eligib|able to obtain|obtain|willing", q) and not re.search(r"currently hold|active", q):
+            return (p["has_security_clearance"] == "Yes" and "Yes" or p["clearance_eligible"] or None), "security clearance"
+        return (p["has_security_clearance"] or None), "security clearance"
     if "sponsor" in q:
         return (p["needs_sponsorship"] or None), "sponsorship"
     if re.search(r"authori[sz]ed to work|eligible to work|right to work|entitled to work|legally (able|permitted) to work|work authori[sz]ation|work permit", q):
@@ -162,9 +168,22 @@ def rule_answer(label: str, profile: dict, cv_text: str = "", company: str = "")
         if not re.search(r"\b(with|in|using|on)\b", tail) and not re.search(r"\b(security|soc|siem|cloud|python|java|android|ios|kotlin|network)\b", q):
             return (p["years_experience"] or None), "experience"
         return None, ""  # tool-specific experience: answered from your CV by AI
-    if re.search(r"language", q) and p["languages"]:
+    if re.search(r"language", q) and not re.search(r"programming|coding", q) and p["languages"]:
         return p["languages"], "languages"
     return None, ""
+
+
+OPEN_QUESTION = re.compile(
+    r"\?|^(why|what|how|describe|tell|share|explain|give an example)\b|proudest|favou?rite project|accomplishment|"
+    r"motivat|cover letter", re.I)
+
+
+def worth_answering(q: dict) -> bool:
+    """Optional questions the AI should still answer: open essay-style questions (why us, proudest project...)."""
+    label = _norm(q["label"])
+    if q["kind"] != "textarea" or not label or label in ("additional information", "type your response"):
+        return False
+    return bool(OPEN_QUESTION.search(label))
 
 
 STORY: dict = {}  # filled from profile.json "story" by job_agent
@@ -290,7 +309,14 @@ def apply_answer(frame, q: dict, answer: str) -> bool:
                 el.evaluate("e => e.click()")
             return True
         if q["kind"] == "checkbox":  # multi-select list, e.g. languages
-            wanted = [w.strip() for w in str(answer).split(",") if w.strip()]
+            wanted = []
+            for part in re.split(r"[,;/]|\band\b", str(answer)):
+                part = part.strip()
+                # "english tamil" (no commas): try each word on its own if the whole phrase isn't an option
+                if part and not pick_option(q["options"], part) and " " in part:
+                    wanted += part.split()
+                elif part:
+                    wanted.append(part)
             done = False
             for w in wanted:
                 opt = pick_option(q["options"], w)

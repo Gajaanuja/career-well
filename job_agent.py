@@ -1043,11 +1043,14 @@ def _ai_answer_questions(questions: list[dict], job: dict, cv_text: str) -> dict
     prompt = f"""You are filling in a job application for the candidate whose CV is below.
 Answer each application question. Rules:
 - Only state facts supported by the CV. Never invent experience, tools, certifications or numbers.
-- For questions with options, reply with the exact text of ONE option. If the CV doesn't support "Yes" for an
+- For questions with options, reply with the exact text of ONE option. For checkbox lists
+  ("check all that apply"), reply with every option that applies, separated by commas. If the CV doesn't support "Yes" for an
   experience/skill question, pick the honest option (e.g. "No", "0", "Less than 1 year").
 - For "years of experience with X" free-text questions, answer a number backed by the CV (0 if none).
-- For open questions (motivation, "why us", "tell us about"), write 2-4 specific, sincere first-person sentences
-  linking the CV to this job. No clichés, no placeholders.
+- For open questions (motivation, "why us", "tell us about", "proudest project"), write 3-5 specific, sincere
+  first-person sentences. Use real projects, tools and results from the CV and link them to this job and company.
+  For "proudest project/accomplishment" questions, pick the CV project most relevant to this job and say why.
+  No clichés, no placeholders, no invented numbers.
 - If a question can't be answered honestly from the CV, use null.
 Return ONLY JSON: {{"answers": {{"<id>": "<answer or null>", ...}}}}
 
@@ -1125,8 +1128,8 @@ def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = T
                 records.append({"question": q["label"][:150], "answer": "", "source": "left for you"
                                 + ("" if answer else f" — add '{topic}' to your screening answers")})
             continue
-        if not q["required"]:
-            continue  # optional and unknown: leave it
+        if not q["required"] and not screening.worth_answering(q):
+            continue  # optional and unknown: leave it (but essay questions like "Why us?" are answered)
         if screening.SENSITIVE.search(q["label"]):
             records.append({"question": q["label"][:150], "answer": "", "source": "left for you (personal)"})
             continue
