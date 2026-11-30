@@ -26,10 +26,10 @@
       ]
     ],
     "education": [
-      "Degree \u2014 University (Start - End)"
+      "Degree — University (Start - End)"
     ],
     "certifications": [
-      "Certification \u2014 Issuer"
+      "Certification — Issuer"
     ]
   },
   "story": {
@@ -51,6 +51,8 @@
     "university": "",
     "other_universities": "",
     "field_of_study": "",
-    "over_18": ""
+    "over_18": "",
+    "gender": "",
+    "veteran_status": ""
   }
 }

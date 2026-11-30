@@ -208,7 +208,16 @@ with st.sidebar:
             new["clearance_eligible"] = c6.selectbox(
                 "Eligible to get one?", yn, yn.index(profile["clearance_eligible"]),
                 help="US government clearances usually require US citizenship.")
-            new["eeo_decline"] = st.checkbox("Decline diversity questions (gender, ethnicity, veteran, disability)",
+            genders = ["", "Female", "Male", "Non-binary"]
+            c7, c8 = st.columns(2)
+            new["gender"] = c7.selectbox("Gender", genders,
+                                         genders.index(profile["gender"]) if profile["gender"] in genders else 0,
+                                         help="Blank = decline to self-identify.")
+            vets = ["", "I am not a protected veteran", "I am a protected veteran"]
+            new["veteran_status"] = c8.selectbox("Veteran status", vets,
+                                                 vets.index(profile["veteran_status"]) if profile["veteran_status"] in vets else 0,
+                                                 help="Blank = decline to self-identify.")
+            new["eeo_decline"] = st.checkbox("Decline other diversity questions (ethnicity, disability, ...)",
                                              profile["eeo_decline"])
             if st.form_submit_button("Save answers", width="stretch"):
                 settings["screening_profile"] = new

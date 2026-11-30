@@ -29,6 +29,8 @@ DEFAULT_PROFILE = {
     "other_universities": "",
     "field_of_study": "",
     "over_18": "",
+    "gender": "",                 # e.g. "Female" - blank = decline to self-identify
+    "veteran_status": "",         # e.g. "I am not a protected veteran" - blank = decline
     "has_security_clearance": "",  # "Yes"/"No": hold an active (US) government security clearance?
     "clearance_eligible": "",      # "Yes"/"No": eligible to obtain one (usually needs US citizenship)?
     "languages": "",              # comma separated, e.g. "English, Tamil"
@@ -79,13 +81,30 @@ def pick_option(options: list[str], desired: str) -> str | None:
             if n == "no" or n.startswith("no,") or n.startswith("no ") or any(n.startswith(w) for w in NO_WORDS[1:4]):
                 return o
         return None
+    aliases = {"female": ["female", "woman", "women"], "male": ["male", "man", "men"]}.get(d)
+    if aliases:  # whole words only, so "male" never matches "female"
+        for o, n in opts:
+            if any(re.search(rf"\b{a}\b", n) for a in aliases):
+                return o
+        return None
     for o, n in opts:
         if n.startswith(d) or d.startswith(n):
             return o
     for o, n in opts:
         if d in n or n in d:
             return o
-    return None
+    # Sentence answers: best word overlap, and "not ..." only matches options that also say no/not.
+    neg = re.compile(r"\b(not|no|don't|do not|never|non)\b")
+    words = lambda s: set(re.findall(r"[a-z]{3,}", s)) - {"not", "the", "and", "you", "your", "are", "one", "more"}
+    dw, dneg = words(d), bool(neg.search(d))
+    best, score = None, 0
+    for o, n in opts:
+        if bool(neg.search(n)) != dneg or any(w in n for w in DECLINE_WORDS):
+            continue
+        s = len(dw & words(n))
+        if s > score:
+            best, score = o, s
+    return best if score >= 1 and len(dw) >= 2 else None
 
 
 COUNTRY_CODES = {"sri lanka": ["sri lanka", "lka", ", lk"]}
@@ -116,8 +135,14 @@ def rule_answer(label: str, profile: dict, cv_text: str = "", company: str = "")
     q = _norm(label)
     p = {**DEFAULT_PROFILE, **(profile or {})}
 
+    decline = "decline" if p.get("eeo_decline", True) else None
+    if re.search(r"\bveteran", q) and p.get("veteran_status"):
+        return p["veteran_status"], "veteran status"
+    if re.search(r"\b(gender|sex)\b", q) and not re.search(r"transgender|orientation|pronoun|identity differ|same as", q) \
+            and p.get("gender"):
+        return p["gender"], "gender"
     if re.search(r"gender|race|ethnic|hispanic|latino|veteran|disabilit|sexual orientation|transgender|pronoun", q):
-        return ("decline" if p.get("eeo_decline", True) else None), "diversity"
+        return decline, "diversity"
     if "clearance" in q:
         if re.search(r"eligib|able to obtain|obtain|willing", q) and not re.search(r"currently hold|active", q):
             return (p["has_security_clearance"] == "Yes" and "Yes" or p["clearance_eligible"] or None), "security clearance"
@@ -238,6 +263,8 @@ COLLECT_JS = r"""() => {
   for (const e of root.querySelectorAll('input, textarea, select')) {
     const type = (e.type || '').toLowerCase();
     if (['hidden', 'submit', 'button', 'file', 'search', 'password', 'reset', 'image'].includes(type) || e.disabled) continue;
+    // Hidden helper inputs under custom dropdowns (aria-hidden, not focusable) aren't questions.
+    if (e.getAttribute('aria-hidden') === 'true' && e.tabIndex === -1 && !['radio', 'checkbox'].includes(type)) continue;
     const req = e.required || e.getAttribute('aria-required') === 'true';
     if (type === 'radio' || type === 'checkbox') {
       const key = e.name || ('_solo' + n);

@@ -1102,6 +1102,19 @@ def _base_cv_text() -> str:
         return ""
 
 
+def _name_answer(label: str) -> str | None:
+    """Name questions the basic filler can miss, e.g. "Legal Name (if different than above)"."""
+    q = label.lower()
+    c = CANDIDATE_PROFILE
+    if re.search(r"legal name|full name|your name\b|^name\b", q):
+        return c.get("full_name") or None
+    if re.search(r"preferred (first )?name|first name|given name", q):
+        return c.get("first_name") or None
+    if re.search(r"last name|surname|family name", q):
+        return c.get("last_name") or None
+    return None
+
+
 def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = True, log=print) -> list[dict]:
     """Answers the unanswered questions in one page/frame. Returns what was done for each question:
     {"question", "answer", "source"} where source is "your profile", "AI", "template" or "left for you"."""
@@ -1113,6 +1126,9 @@ def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = T
         if q["filled"] or not q["label"].strip():
             continue
         answer, topic = screening.rule_answer(q["label"], profile, cv_text, company)
+        name_answer = _name_answer(q["label"]) if q["kind"] in ("text", "textarea") else None
+        if name_answer:
+            answer, topic = name_answer, "name"
         if topic == "source" and q["options"]:
             answer = next((c for c in screening.source_candidates(answer, company)
                            if screening.pick_option(q["options"], c)), None)
