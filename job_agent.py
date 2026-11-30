@@ -535,10 +535,14 @@ def _gemini_tailor(prompt: str) -> tuple[dict, str] | None:
                 return updates, model
         except Exception as e:
             code = getattr(e, "code", None)
+            if code == 429:
+                print(f"  [Gemini] {model}: free quota used up, trying the next model (skipping it for 1 hour).")
+                _model_cooldown[model] = time.time() + 3600
+                continue
             print(f"  [Gemini] {model} failed: {code or type(e).__name__} {str(e)[:100]}")
             if code == 404:
                 _model_cooldown[model] = time.time() + 24 * 3600   # model doesn't exist for this key
-            elif code in (429, 500, 503, 504) or isinstance(e, TimeoutError):
+            elif code in (500, 503, 504) or isinstance(e, TimeoutError):
                 _model_cooldown[model] = time.time() + 180         # busy: skip for 3 minutes
     return None
 
@@ -1078,6 +1082,9 @@ QUESTIONS:
         except Exception as e:
             code = getattr(e, "code", None)
             print(f"  [Gemini] {model} (questions) failed: {code or type(e).__name__}")
+            if code == 429:
+                _model_cooldown[model] = time.time() + 3600
+                continue
             if code == 404:
                 _model_cooldown[model] = time.time() + 24 * 3600
             elif code in (429, 500, 503, 504) or isinstance(e, TimeoutError):

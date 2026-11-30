@@ -127,12 +127,22 @@ with st.sidebar:
             st.caption("Without a Jooble key, Sri Lanka jobs only come from remote jobs open to Sri Lanka.")
 
     st.divider()
+    BROWSER_MODES = ["Auto-fill in Chrome", "Open in my normal browser"]
+    saved_mode = settings.get("browser_mode", BROWSER_MODES[0])
     browser_mode = st.radio(
         "When approving a job",
-        ["Auto-fill in Chrome", "Open in my normal browser"],
+        BROWSER_MODES,
+        index=BROWSER_MODES.index(saved_mode) if saved_mode in BROWSER_MODES else 0,
         help="Auto-fill uses Google Chrome with its own saved profile: sign in to Google once and it is remembered. "
              "'Normal browser' opens the job in your everyday browser (already signed in) and shows the CV in Finder, without auto-fill.",
     )
+
+    if browser_mode != settings.get("browser_mode", BROWSER_MODES[0]):
+        settings["browser_mode"] = browser_mode
+        job_agent.save_app_settings(settings)
+    if browser_mode != BROWSER_MODES[0]:
+        st.warning("Auto-fill is **off**: approved jobs only open in your normal browser. "
+                   "Choose **Auto-fill in Chrome** to let the agent apply.")
 
     auto_submit = st.toggle(
         "Auto-submit applications",
@@ -280,7 +290,10 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
     if browser_mode == "Open in my normal browser" or job_sources.is_manual_only(url):
         job_agent.open_in_default_browser(url, tailored_path)
         job_agent.record_application(job, tailored_path, "To confirm", "Opened in normal browser")
-        st.info("Opened the job in your normal browser and showed the tailored CV in Finder. "
+        why = ("this site doesn't allow automated applying" if job_sources.is_manual_only(url)
+               else "'Open in my normal browser' is selected in the sidebar")
+        st.info(f"Auto-fill skipped because {why}. "
+                "Opened the job in your normal browser and showed the tailored CV in Finder. "
                 "Click Apply there and attach the CV. Then mark it **Applied** in 📋 My applications.")
     else:
         st.info("Opening Chrome: it clicks **Apply**, uploads your CV, fills your details and steps through the form. "
