@@ -169,7 +169,7 @@ with st.sidebar:
         job_agent.save_app_settings(settings)
 
     profile = {**screening.DEFAULT_PROFILE, **settings.get("screening_profile", {})}
-    for _k in ("gender", "veteran_status", "has_security_clearance", "clearance_eligible", "languages",
+    for _k in ("gender", "veteran_status", "race", "hispanic_latino", "has_security_clearance", "clearance_eligible", "languages",
                "university", "other_universities", "field_of_study", "over_18"):
         profile.setdefault(_k, "")  # older settings (or an older screening.py still loaded) may lack these
     blanks = [k for k in ("work_authorized", "needs_sponsorship", "willing_to_relocate", "salary_expectation",
@@ -224,7 +224,11 @@ with st.sidebar:
             new["veteran_status"] = c8.selectbox("Veteran status", vets,
                                                  vets.index(profile["veteran_status"]) if profile["veteran_status"] in vets else 0,
                                                  help="Blank = decline to self-identify.")
-            new["eeo_decline"] = st.checkbox("Decline other diversity questions (ethnicity, disability, ...)",
+            c9, c10 = st.columns(2)
+            new["race"] = c9.text_input("Race / ethnicity", profile.get("race", ""), placeholder="e.g. Asian",
+                                        help="Blank = decline to self-identify.")
+            new["hispanic_latino"] = c10.selectbox("Hispanic or Latino?", yn, _yn_index(profile.get("hispanic_latino", "")))
+            new["eeo_decline"] = st.checkbox("Decline other diversity questions (disability, ...)",
                                              profile["eeo_decline"])
             if st.form_submit_button("Save answers", width="stretch"):
                 settings["screening_profile"] = new

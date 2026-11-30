@@ -53,6 +53,8 @@
     "field_of_study": "",
     "over_18": "",
     "gender": "",
-    "veteran_status": ""
+    "veteran_status": "",
+    "race": "",
+    "hispanic_latino": ""
   }
 }

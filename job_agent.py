@@ -1144,13 +1144,27 @@ def _name_answer(label: str) -> str | None:
 
 def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = True, log=print) -> list[dict]:
     """Answers the unanswered questions in one page/frame. Returns what was done for each question:
-    {"question", "answer", "source"} where source is "your profile", "AI", "template" or "left for you"."""
+    {"question", "answer", "source"} where source is "your profile", "AI", "template" or "left for you".
+    Runs a second pass for questions that only appear after an answer (e.g. race after "Hispanic/Latino: No")."""
+    records = _answer_pass(frame, job, profile, use_ai, set())
+    if any(r["answer"] for r in records):
+        try:
+            frame.wait_for_timeout(800)
+        except Exception:
+            pass
+        records += _answer_pass(frame, job, profile, use_ai, {r["question"] for r in records})
+    for r in records:
+        log(f"  [Q] {r['source']:28} {r['question'][:60]} -> {str(r['answer'])[:50]}")
+    return records
+
+
+def _answer_pass(frame, job: dict, profile: dict, use_ai: bool, done_labels: set) -> list[dict]:
     records = []
     cv_text = _base_cv_text()
     company = (job or {}).get("company", "")
     open_qs = []
     for q in screening.collect_questions(frame):
-        if q["filled"] or not q["label"].strip():
+        if q["filled"] or not q["label"].strip() or q["label"][:150] in done_labels:
             continue
         answer, topic = screening.rule_answer(q["label"], profile, cv_text, company)
         name_answer = _name_answer(q["label"]) if q["kind"] in ("text", "textarea") else None
@@ -1164,6 +1178,8 @@ def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = T
             tries = [p["university"]] + [u.strip() for u in p["other_universities"].split(",") if u.strip()]
             answer = next((u for u in tries if screening.pick_option(q["options"], u)), None) \
                 or next((o for o in q["options"] if re.search(r"other|not listed", o, re.I)), None)
+        if topic == "race" and q["options"]:
+            answer = screening.pick_race(q["options"], answer, (profile or {}).get("country", ""))
         if topic:
             if answer and screening.apply_answer(frame, q, answer):
                 records.append({"question": q["label"][:150], "answer": answer, "source": f"your profile ({topic})"})
@@ -1188,8 +1204,6 @@ def answer_screening_questions(frame, job: dict, profile: dict, use_ai: bool = T
                 records.append({"question": q["label"][:150], "answer": str(answer), "source": source})
             else:
                 records.append({"question": q["label"][:150], "answer": "", "source": "left for you"})
-    for r in records:
-        log(f"  [Q] {r['source']:28} {r['question'][:60]} -> {str(r['answer'])[:50]}")
     return records
 
 

@@ -31,6 +31,8 @@ DEFAULT_PROFILE = {
     "over_18": "",
     "gender": "",                 # e.g. "Female" - blank = decline to self-identify
     "veteran_status": "",         # e.g. "I am not a protected veteran" - blank = decline
+    "hispanic_latino": "",        # "Yes"/"No" - blank = decline
+    "race": "",                   # e.g. "Asian" - blank = decline
     "has_security_clearance": "",  # "Yes"/"No": hold an active (US) government security clearance?
     "clearance_eligible": "",      # "Yes"/"No": eligible to obtain one (usually needs US citizenship)?
     "languages": "",              # comma separated, e.g. "English, Tamil"
@@ -107,6 +109,23 @@ def pick_option(options: list[str], desired: str) -> str | None:
     return best if score >= 1 and len(dw) >= 2 else None
 
 
+SOUTH_ASIA = ("sri lanka", "india", "pakistan", "bangladesh", "nepal", "bhutan", "maldives")
+
+
+def pick_race(options: list[str], race: str, country: str = "") -> str | None:
+    """'Asian' -> the plain 'Asian' option if there is one; if the form only lists subgroups
+    (East/South/Southeast Asian), use your country to choose (Sri Lanka -> South Asian)."""
+    r = _norm(race)
+    for o in options:
+        if _norm(o) == r or _norm(o).startswith(r + " ") or _norm(o).startswith(r + "("):
+            return o
+    if r == "asian" and _norm(country) in SOUTH_ASIA:
+        sub = next((o for o in options if "south asian" in _norm(o) and "southeast" not in _norm(o)), None)
+        if sub:
+            return sub
+    return pick_option(options, race)
+
+
 COUNTRY_CODES = {"sri lanka": ["sri lanka", "lka", ", lk"]}
 
 
@@ -141,6 +160,10 @@ def rule_answer(label: str, profile: dict, cv_text: str = "", company: str = "")
     if re.search(r"\b(gender|sex)\b", q) and not re.search(r"transgender|orientation|pronoun|identity differ|same as", q) \
             and p.get("gender"):
         return p["gender"], "gender"
+    if re.search(r"hispanic|latin[oa]|latinx", q) and not re.search(r"\brace\b", q) and p.get("hispanic_latino"):
+        return p["hispanic_latino"], "hispanic/latino"
+    if re.search(r"\brace\b|ethnic", q) and p.get("race"):
+        return p["race"], "race"
     if re.search(r"gender|race|ethnic|hispanic|latino|veteran|disabilit|sexual orientation|transgender|pronoun", q):
         return decline, "diversity"
     if "clearance" in q:
