@@ -264,6 +264,31 @@ def already_handled(job: dict, seen_urls: set, tracker_keys: set) -> bool:
             or job_key(job.get("company", ""), job.get("title", "")) in tracker_keys)
 
 
+def handled_sets() -> tuple[set, set]:
+    """(urls, company|title keys) of every job you've applied to, opened or dismissed."""
+    tracker = load_tracker()
+    urls = set(load_seen_jobs()) | {e.get("job_url") for e in tracker if e.get("job_url")}
+    keys = {job_key(e.get("company", ""), e.get("title", "")) for e in tracker}
+    return urls, keys
+
+
+def prune_pending_jobs() -> int:
+    """Removes queued jobs you've already applied to / dismissed, and duplicates of the same job
+    from other sites. Returns how many were removed."""
+    pending = load_pending_jobs()
+    urls, keys = handled_sets()
+    kept, kept_keys = [], set()
+    for job in pending:
+        key = job_key(job.get("company", ""), job.get("title", ""))
+        if already_handled(job, urls, keys) or key in kept_keys:
+            continue
+        kept.append(job)
+        kept_keys.add(key)
+    if len(kept) != len(pending):
+        save_pending_jobs(kept)
+    return len(pending) - len(kept)
+
+
 def job_matches_preferences(job: dict, prefs: dict | None) -> bool:
     """Used to tidy the queue after you change your job preferences."""
     job_sources.set_preferences(prefs)
@@ -357,7 +382,10 @@ LAST_SEARCH_LOG: list[str] = []  # per-source results of the last search, shown 
 def scrape_and_queue_new_roles(force: bool = False) -> list:
     print("Checking job APIs (all companies) and your company boards...\n")
     settings = load_app_settings()
-    seen_urls = load_seen_jobs()
+    removed = prune_pending_jobs()
+    if removed:
+        print(f"Removed {removed} job(s) from the queue that you already applied to or that were duplicates.")
+    seen_urls, tracker_keys = handled_sets()
     pending_jobs = load_pending_jobs()
     pending_urls = {job["job_url"] for job in pending_jobs}
 
@@ -381,7 +409,6 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
     if ENABLE_JOBSPY:
         found += _scrape_linkedin_indeed()
 
-    tracker_keys = {job_key(e["company"], e["title"]) for e in load_tracker()}
     pending_keys = {job_key(j.get("company", ""), j.get("title", "")) for j in pending_jobs}
     newly_added, skipped = [], 0
     for job in found:

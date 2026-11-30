@@ -250,6 +250,7 @@ with st.sidebar:
     )
 
     st.divider()
+    job_agent.prune_pending_jobs()  # hide jobs already applied to / dismissed, and cross-site duplicates
     pending_jobs = job_agent.load_pending_jobs()
     seen_urls = job_agent.load_seen_jobs()
 
