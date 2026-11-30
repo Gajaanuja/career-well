@@ -771,7 +771,7 @@ def _fill_location(context, el, value: str):
     el.click()
     el.fill("")
     el.type(city, delay=60)
-    for _ in range(8):  # suggestions load asynchronously
+    for _ in range(12):  # suggestions load asynchronously (can take a few seconds)
         context.wait_for_timeout(500)
         items = context.locator(LOCATION_SUGGESTIONS).filter(has_text=city)
         all_texts = [t.strip() for t in items.all_inner_texts()]

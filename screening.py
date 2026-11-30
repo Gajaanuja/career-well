@@ -73,14 +73,22 @@ def pick_option(options: list[str], desired: str) -> str | None:
             if any(w in n for w in DECLINE_WORDS):
                 return o
         return None
+    negated = re.compile(r"\b(not|no|don't|do not|unable|cannot|can't)\b")
     if d == "yes":
         for o, n in opts:
             if n.startswith("yes") or any(n.startswith(w) for w in YES_WORDS[1:]):
+                return o
+        # Sentence options, e.g. "I am willing to relocate to this job's location." (never "I currently live ...")
+        for o, n in opts:
+            if re.search(r"\bwilling\b|\brelocat", n) and not negated.search(n):
                 return o
         return None
     if d == "no":
         for o, n in opts:
             if n == "no" or n.startswith("no,") or n.startswith("no ") or any(n.startswith(w) for w in NO_WORDS[1:4]):
+                return o
+        for o, n in opts:
+            if re.search(r"\bwilling\b|\brelocat", n) and negated.search(n):
                 return o
         return None
     aliases = {"female": ["female", "woman", "women"], "male": ["male", "man", "men"]}.get(d)
@@ -329,9 +337,15 @@ def _combobox_options(frame, el, typed: str | None) -> list:
     el.click()
     if typed:
         el.fill("")
-        el.type(typed[:40], delay=20)
-    frame.wait_for_timeout(1200)
-    return frame.locator("[role=option]:visible").all()
+        el.type(typed[:40], delay=50)
+    # Searches (e.g. city lookups) can take a few seconds: wait for options, up to ~6s.
+    opts = frame.locator("[role=option]:visible")
+    for _ in range(12 if typed else 4):
+        frame.wait_for_timeout(500)
+        if opts.count() and not re.search(r"loading|searching", opts.first.inner_text() or "", re.I):
+            frame.wait_for_timeout(300)  # let the rest of the list arrive
+            break
+    return opts.all()
 
 
 def apply_answer(frame, q: dict, answer: str) -> bool:
