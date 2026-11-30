@@ -1,9 +1,36 @@
+import importlib
 import os
 import subprocess
+import sys
 import streamlit as st
-import job_agent
-import job_sources
-import screening
+
+
+# Streamlit re-runs app.py on every change, but keeps the modules it imports in memory. Reload our own
+# modules when their file has changed, so code updates work without restarting the app.
+# (The modification times are kept in sys.modules so they survive Streamlit's re-runs of this script.)
+_MTIMES = sys.modules.setdefault("_job_finder_mtimes", type(sys)("_job_finder_mtimes")).__dict__.setdefault("m", {})
+
+
+def _load_fresh_modules():
+    changed = False
+    for name in ("job_sources", "screening", "salary", "job_agent"):  # job_agent last: it imports the others
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        mod = sys.modules.get(name)
+        # Not tracked yet = possibly loaded by an older version of this app: reload once to be safe.
+        if mod is not None and (changed or _MTIMES.get(name) != mtime):
+            importlib.reload(mod)
+            changed = True
+        _MTIMES[name] = mtime
+
+
+_load_fresh_modules()
+import job_agent  # noqa: E402
+import job_sources  # noqa: E402
+import screening  # noqa: E402
 
 st.set_page_config(page_title="Job Finder Agent", page_icon="🛡️", layout="wide")
 
