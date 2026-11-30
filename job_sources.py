@@ -38,7 +38,8 @@ DEFAULT_PREFS = {
     ],
     # The title must ALSO contain one of these (filters out e.g. "Security Account Executive"). Empty = skip check.
     "role_words": ["analyst", "engineer", "researcher", "specialist", "consultant", "tester", "associate",
-                   "intern", "graduate", "responder", "hunter", "operator"],
+                   "intern", "graduate", "responder", "hunter", "operator", "scientist", "developer",
+                   "programmer", "administrator", "technician", "officer", "designer", "assistant"],
     # Titles containing any of these are skipped.
     "exclude": ["senior", "sr", "staff", "principal", "lead", "manager", "director", "head", "vp",
                 "vice president", "chief", "architect", "account executive", "sales", "marketing", "recruit",
@@ -54,12 +55,14 @@ DEFAULT_PREFS = {
 
 # Sources that cover ALL employers. Key-less ones are on by default.
 DEFAULT_SOURCES = {"company_boards": True, "himalayas": True, "remotive": True, "jobicy": True,
-                   "arbeitnow": True, "adzuna": True, "jooble": True}
+                   "weworkremotely": True, "workingnomads": True, "arbeitnow": True, "adzuna": True, "jooble": True}
 SOURCE_LABELS = {
     "company_boards": "Company career boards you list (Greenhouse/Lever/Ashby)",
     "himalayas": "Himalayas — remote jobs, all companies",
     "remotive": "Remotive — remote jobs, all companies",
     "jobicy": "Jobicy — remote jobs, all companies",
+    "weworkremotely": "We Work Remotely — remote jobs, all companies",
+    "workingnomads": "Working Nomads — remote jobs, all companies",
     "arbeitnow": "Arbeitnow — Europe (mostly Germany), all companies",
     "adzuna": "Adzuna — US/UK/EU/AU/NZ/SG/CA/IN, all companies (free key)",
     "jooble": "Jooble — 60+ countries incl. Sri Lanka, all companies (free key)",
@@ -94,7 +97,10 @@ def _kw_regex(words) -> re.Pattern | None:
 def set_preferences(prefs: dict | None):
     global _prefs
     _prefs = {**DEFAULT_PREFS, **{k: v for k, v in (prefs or {}).items() if not k.startswith("_")}}
-    _prefs["_tracks"] = [(t["name"], _kw_regex(t.get("keywords"))) for t in _prefs["tracks"] if t.get("name")]
+    # per track: (name, [(keyword, regex)]) - multi-word keywords like "data scientist" are specific enough
+    # on their own, so they skip the extra role-word check.
+    _prefs["_tracks"] = [(t["name"], [(k, _kw_regex([k])) for k in t.get("keywords", []) if k.strip()])
+                         for t in _prefs["tracks"] if t.get("name")]
     _prefs["_role"] = _kw_regex(_prefs["role_words"])
     _prefs["_exclude"] = _kw_regex(_prefs["exclude"])
 
@@ -155,11 +161,11 @@ def classify(title: str) -> str | None:
     """Returns the track (category) this title belongs to, or None if it isn't a job you want."""
     if _prefs["_exclude"] and _prefs["_exclude"].search(title):
         return None
-    if _prefs["_role"] and not _prefs["_role"].search(title):
-        return None
-    for name, rx in _prefs["_tracks"]:
-        if rx and rx.search(title):
-            return name
+    for name, kws in _prefs["_tracks"]:
+        for kw, rx in kws:
+            if rx and rx.search(title):
+                if len(kw.split()) >= 2 or not _prefs["_role"] or _prefs["_role"].search(title):
+                    return name
     return None
 
 
@@ -344,24 +350,87 @@ def fetch_himalayas() -> list[dict]:
 
 
 def fetch_remotive() -> list[dict]:
-    jobs = []
+    jobs, raw = [], []
+    for cat in _industries(REMOTIVE_CATEGORIES):
+        raw += _get("https://remotive.com/api/remote-jobs", category=cat, limit=100).get("jobs", [])
+        time.sleep(0.5)
     for q in _prefs["adzuna_queries"]:
-        data = _get("https://remotive.com/api/remote-jobs", search=q, limit=100)
-        for j in data.get("jobs", []):
-            job = _job_from_remote(j.get("title"), j.get("company_name", ""), j.get("candidate_required_location", ""),
-                                   j.get("url"), _clean_html(j.get("description", "")), "Remotive",
-                                   _parse_iso(j.get("publication_date")))
+        raw += _get("https://remotive.com/api/remote-jobs", search=q, limit=100).get("jobs", [])
+        time.sleep(0.5)
+    for j in raw:
+        job = _job_from_remote(j.get("title"), j.get("company_name", ""), j.get("candidate_required_location", ""),
+                               j.get("url"), _clean_html(j.get("description", "")), "Remotive",
+                               _parse_iso(j.get("publication_date")))
+        if job:
+            jobs.append(job)
+    return jobs
+
+
+# Topic words in your job types / search phrases -> each site's category names.
+JOBICY_INDUSTRIES = {"security": ["secur", "soc", "cyber", "threat", "pentest"],
+                     "data-science": ["data", "machine learning", "ml ", "analytics", "ai "],
+                     "dev": ["developer", "software", "engineer", "programmer", "frontend", "backend", "android", "ios"],
+                     "design-multimedia": ["design", "ux", "ui "], "marketing": ["marketing", "seo"],
+                     "copywriting": ["writer", "content"], "admin": ["admin"], "hr": ["recruit", "hr "],
+                     "accounting-finance": ["account", "finance"], "supporting": ["support"]}
+REMOTIVE_CATEGORIES = {"data": ["data", "analytics"], "artificial-intelligence": ["machine learning", "ai ", "ml "],
+                       "software-development": ["developer", "software", "programmer", "frontend", "backend"],
+                       "devops": ["devops", "sre", "cloud"], "design": ["design", "ux"], "qa": ["qa", "test"],
+                       "product": ["product manager"], "marketing": ["marketing"]}
+
+
+def _industries(mapping: dict) -> list[str]:
+    """Site categories relevant to your job types and search phrases."""
+    words = " ".join([t["name"] + " " + " ".join(t.get("keywords", [])) for t in _prefs["tracks"]]
+                     + list(_prefs["adzuna_queries"])).lower() + " "
+    return [cat for cat, hints in mapping.items() if any(h in words for h in hints)]
+
+
+def fetch_weworkremotely() -> list[dict]:
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    jobs = []
+    for feed in ("remote-jobs.rss", "categories/remote-programming-jobs.rss"):
+        r = requests.get(f"https://weworkremotely.com/{feed}", timeout=TIMEOUT, headers={"User-Agent": USER_AGENT})
+        r.raise_for_status()
+        for it in ET.fromstring(r.content).findall(".//item"):
+            company, _, title = (it.findtext("title") or "").partition(": ")
+            if not title:
+                company, title = "", company
+            try:
+                posted = parsedate_to_datetime(it.findtext("pubDate") or "")
+            except (TypeError, ValueError):
+                posted = None
+            region = (it.findtext("region") or "").replace("Only", "").strip()
+            if region.lower().startswith("anywhere"):
+                region = "Worldwide"
+            job = _job_from_remote(title, company, region or (it.findtext("country") or ""), it.findtext("link"),
+                                   _clean_html(it.findtext("description") or ""), "We Work Remotely", posted)
             if job:
                 jobs.append(job)
         time.sleep(0.5)
     return jobs
 
 
+def fetch_workingnomads() -> list[dict]:
+    data = _get("https://www.workingnomads.com/api/exposed_jobs/")
+    jobs = []
+    for j in data:
+        job = _job_from_remote(j.get("title"), j.get("company_name", ""), j.get("location", ""), j.get("url"),
+                               _clean_html(j.get("description", "")), "Working Nomads", _parse_iso(j.get("pub_date")))
+        if job:
+            jobs.append(job)
+    return jobs
+
+
 def fetch_jobicy() -> list[dict]:
-    raw = _get("https://jobicy.com/api/v2/remote-jobs", count=100, industry="security").get("jobs", [])
-    for q in _prefs["adzuna_queries"]:
+    raw = []
+    for industry in _industries(JOBICY_INDUSTRIES):
+        raw += _get("https://jobicy.com/api/v2/remote-jobs", count=100, industry=industry).get("jobs", [])
         time.sleep(0.5)
+    for q in _prefs["adzuna_queries"]:
         raw += _get("https://jobicy.com/api/v2/remote-jobs", count=50, tag=q).get("jobs", [])
+        time.sleep(0.5)
     jobs = []
     for j in raw:
         job = _job_from_remote(j.get("jobTitle"), j.get("companyName", ""), j.get("jobGeo", ""), j.get("url"),
@@ -449,8 +518,9 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
     fetchers = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby}
     all_jobs = []
 
-    for name, fn in (("himalayas", fetch_himalayas), ("remotive", fetch_remotive),
-                     ("jobicy", fetch_jobicy), ("arbeitnow", fetch_arbeitnow)):
+    for name, fn in (("himalayas", fetch_himalayas), ("remotive", fetch_remotive), ("jobicy", fetch_jobicy),
+                     ("weworkremotely", fetch_weworkremotely), ("workingnomads", fetch_workingnomads),
+                     ("arbeitnow", fetch_arbeitnow)):
         if not sources.get(name):
             continue
         if not force and _recently_fetched(name):

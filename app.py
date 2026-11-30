@@ -28,9 +28,15 @@ with st.sidebar:
             before = len(job_agent.load_pending_jobs())
             job_agent.scrape_and_queue_new_roles(force=True)
             st.session_state["found_msg"] = f"Found {len(job_agent.load_pending_jobs()) - before} new job(s)."
+            st.session_state["search_log"] = list(job_agent.LAST_SEARCH_LOG)
         st.rerun()
     if st.session_state.get("found_msg"):
         st.success(st.session_state.pop("found_msg"))
+    if st.session_state.get("search_log"):
+        with st.expander("Results by source (last search)"):
+            st.caption("'matching' = jobs that fit your job types and countries. Few results? Add more keywords "
+                       "or search phrases in 🎯 Job preferences, allow 'senior', or add a Jooble/Adzuna key.")
+            st.code("\n".join(st.session_state["search_log"]), language=None)
 
     if st.button("👀 Preview a Demo CV", width="stretch"):
         st.session_state["show_demo"] = True

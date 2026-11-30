@@ -351,6 +351,9 @@ def _scrape_linkedin_indeed() -> list[dict]:
             for _, r in df.iterrows()]
 
 
+LAST_SEARCH_LOG: list[str] = []  # per-source results of the last search, shown in the dashboard
+
+
 def scrape_and_queue_new_roles(force: bool = False) -> list:
     print("Checking job APIs (all companies) and your company boards...\n")
     settings = load_app_settings()
@@ -358,7 +361,14 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
     pending_jobs = load_pending_jobs()
     pending_urls = {job["job_url"] for job in pending_jobs}
 
+    LAST_SEARCH_LOG.clear()
+
+    def log(msg: str):
+        print(msg)
+        LAST_SEARCH_LOG.append(msg.strip())
+
     found = job_sources.fetch_all(
+        log=log,
         boards=settings.get("boards") or job_sources.DEFAULT_BOARDS,
         adzuna_id=settings.get("adzuna_app_id", ""),
         adzuna_key=settings.get("adzuna_app_key", ""),
