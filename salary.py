@@ -17,7 +17,9 @@ COUNTRY_CURRENCY = [
     (r"switzerland|zurich|geneva", "CHF"),
     (r"sweden|stockholm", "SEK"), (r"norway|oslo", "NOK"), (r"denmark|copenhagen", "DKK"),
     (r"poland|warsaw|krakow", "PLN"), (r"czech|prague", "CZK"), (r"romania|bucharest", "RON"),
-    (r"hungary|budapest", "HUF"),
+    (r"hungary|budapest", "HUF"), (r"bulgaria|sofia", "BGN"), (r"iceland|reykjav", "ISK"),
+    (r"serbia|belgrade", "RSD"), (r"ukraine|kyiv|kiev|lviv", "UAH"), (r"turkey|türkiye|istanbul|ankara", "TRY"),
+    (r"qatar|doha", "QAR"),
     (r"canada|toronto|vancouver|montreal|ottawa|calgary", "CAD"),
     (r"australia|sydney|melbourne|brisbane|perth", "AUD"), (r"new zealand|auckland|wellington", "NZD"),
     (r"singapore", "SGD"), (r"india|bangalore|bengaluru|mumbai|delhi|hyderabad|pune|chennai", "INR"),
@@ -32,7 +34,7 @@ SYMBOLS = [("£", "GBP"), ("€", "EUR"), ("₹", "INR"), ("¥", "JPY"), ("₱",
            ("a$", "AUD"), ("au$", "AUD"), ("c$", "CAD"), ("ca$", "CAD"), ("s$", "SGD"), ("nz$", "NZD"),
            ("rs.", "LKR")]
 CODES = {"USD", "GBP", "EUR", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "RON", "HUF", "CAD", "AUD", "NZD", "SGD",
-         "INR", "LKR", "JPY", "AED", "SAR", "ILS", "MYR", "HKD", "ZAR", "BRL", "MXN", "PHP", "IDR", "VND", "PKR", "BDT"}
+         "INR", "LKR", "JPY", "AED", "SAR", "ILS", "MYR", "HKD", "ZAR", "BRL", "MXN", "PHP", "IDR", "VND", "PKR", "BDT", "BGN", "ISK", "RSD", "UAH", "TRY", "QAR"}
 
 
 def _rates() -> dict:

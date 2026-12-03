@@ -2,6 +2,7 @@ import importlib
 import os
 import subprocess
 import sys
+import time
 import streamlit as st
 
 
@@ -115,6 +116,20 @@ with st.sidebar:
                                    height=90, help="Remove 'senior', 'lead' etc. here if you want senior roles.")
             regions = st.multiselect("Countries / regions", job_sources.ALL_REGIONS,
                                      [r for r in prefs["regions"] if r in job_sources.ALL_REGIONS])
+            groups = st.multiselect(
+                "➕ Add whole groups of countries", list(job_sources.COUNTRY_GROUPS),
+                help="Added to the countries above when you save. " + " · ".join(
+                    f"**{g}**: {', '.join(job_sources.place_name(r) for r in rs)}"
+                    for g, rs in job_sources.COUNTRY_GROUPS.items()))
+            extra_regions = st.text_input(
+                "Other countries or cities (comma separated)",
+                ", ".join(r for r in prefs["regions"] if r not in job_sources.ALL_REGIONS),
+                placeholder="e.g. Kosovo, Bosnia, Vietnam",
+                help="Anything not in the list. Jobs whose location names it are kept; Jooble also searches there.")
+            english_only = st.checkbox(
+                "Only jobs I can do in English", prefs.get("english_only", False),
+                help="Skips postings written in another language, or that require another language "
+                     "('fluent German required', 'Dutch C1'). A language that is only 'a plus' is fine.")
             include_remote = st.checkbox("Also include fully remote jobs (no country given)", prefs["include_remote"])
             max_age = st.slider("Only jobs posted in the last … days", 1, 60, int(prefs["max_age_days"]))
             queries = st.text_area("Search phrases (one per line)", "\n".join(prefs["adzuna_queries"]),
@@ -124,6 +139,9 @@ with st.sidebar:
             delete_prefs = c2.form_submit_button("Delete set", width="stretch",
                                                  disabled=edit_name == NEW or len(presets) == 1)
         if save_prefs:
+            regions = list(dict.fromkeys(
+                regions + [r for g in groups for r in job_sources.COUNTRY_GROUPS[g]]
+                + [r.strip() for r in extra_regions.split(",") if r.strip()]))
             tracks = []
             for line in tracks_text.splitlines():
                 if not line.strip():
@@ -146,7 +164,8 @@ with st.sidebar:
                     "tracks": tracks,
                     "role_words": [w.strip() for w in role_words.split(",") if w.strip()] if use_role_words else [],
                     "exclude": [w.strip() for w in exclude.split(",") if w.strip()],
-                    "regions": regions, "include_remote": include_remote, "max_age_days": max_age,
+                    "regions": regions, "include_remote": include_remote, "english_only": english_only,
+                    "max_age_days": max_age,
                     "adzuna_queries": [q.strip() for q in queries.splitlines() if q.strip()],
                 }
                 if edit_name == NEW:
@@ -170,16 +189,29 @@ with st.sidebar:
             job_agent.save_pending_jobs([j for j in queued if j["job_url"] not in stale_urls])
             st.rerun()
 
+    portals = job_sources.gov_portals((settings.get("job_prefs") or {}).get("regions", []),
+                                      ((settings.get("job_prefs") or {}).get("adzuna_queries") or [""])[0])
+    if portals:
+        with st.expander(f"🏛️ Government job sites for your countries ({len(portals)})"):
+            st.caption("Sweden, Germany, Singapore and USAJOBS (US) are searched automatically (see ⚙️ Job sources). "
+                       "These official sites have no API, so open them to search by hand:")
+            for country, name, url in portals:
+                st.markdown(f"- **{country}** — [{name}]({url})")
+
     with st.expander("⚙️ Job sources"):
         st.markdown("**Search all companies** — tick the sources to use:")
         current = {**job_sources.DEFAULT_SOURCES, **settings.get("sources", {})}
         chosen = {k: st.checkbox(label, current[k], key=f"src_{k}") for k, label in job_sources.SOURCE_LABELS.items()}
-        st.markdown("**Free API keys** (optional — add more countries, incl. Sri Lanka via Jooble)")
+        st.markdown("**Free API keys** (optional — add more countries, incl. all of Europe and Sri Lanka via Jooble)")
         jb_key = st.text_input("Jooble API key — [get one](https://jooble.org/api/about)",
                                value=settings.get("jooble_api_key", ""), type="password")
         az_id = st.text_input("Adzuna App ID — [get one](https://developer.adzuna.com/)",
                               value=settings.get("adzuna_app_id", ""))
         az_key = st.text_input("Adzuna App Key", value=settings.get("adzuna_app_key", ""), type="password")
+        us_key = st.text_input("USAJOBS API key — [get one](https://developer.usajobs.gov/apirequest/)",
+                               value=settings.get("usajobs_api_key", ""), type="password")
+        us_email = st.text_input("Email you registered with USAJOBS", value=settings.get("usajobs_email", ""),
+                                 help="USAJOBS requires it with every search. It is only sent to USAJOBS.")
         boards = settings.get("boards") or job_sources.DEFAULT_BOARDS
         st.markdown("**Extra companies to watch** (optional, one per line — the name in the company's "
                     "Greenhouse/Lever/Ashby careers URL)")
@@ -190,6 +222,7 @@ with st.sidebar:
             settings["sources"] = chosen
             settings["jooble_api_key"] = jb_key.strip()
             settings["adzuna_app_id"], settings["adzuna_app_key"] = az_id.strip(), az_key.strip()
+            settings["usajobs_api_key"], settings["usajobs_email"] = us_key.strip(), us_email.strip()
             settings["boards"] = {k: [n.strip() for n in v.splitlines() if n.strip()]
                                   for k, v in (("greenhouse", gh), ("lever", lv), ("ashby", ab))}
             job_agent.save_app_settings(settings)
@@ -445,8 +478,7 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
         cover_path = make_cover_letter(job, tailored_path)
     if cover_path and os.path.exists(cover_path):
         show_cover_letter(cover_path, f"apply_{idx}")
-    remove_from_queue(job)
-    url = job.get("apply_url") or job["job_url"]
+    url = job.get("apply_url") or job["job_url"]  # the job leaves New jobs only once it's submitted
 
     if browser_mode == "Open in my normal browser" or job_sources.is_manual_only(url):
         job_agent.open_in_default_browser(url, tailored_path)
@@ -455,7 +487,8 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
                else "'Open in my normal browser' is selected in the sidebar")
         st.info(f"Auto-fill skipped because {why}. "
                 "Opened the job in your normal browser and showed the tailored CV in Finder. "
-                "Click Apply there and attach the CV. Then mark it **Applied** in 📋 My applications.")
+                "Click Apply there and attach the CV. The job stays in New jobs until you click "
+                "**✔️ I've applied** on it.")
     else:
         st.info("Opening Chrome: it clicks **Apply**, uploads your CV, fills your details and steps through the form. "
                 "If the site asks you to **sign in**, do it in that window and the agent continues by itself. "
@@ -470,6 +503,11 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
                                                   use_ai=use_ai)
         job_agent.record_application(job, tailored_path, "Applied" if fill.get("submitted") else "To confirm",
                                      fill.get("status") or fill.get("error") or "")
+        if fill.get("submitted"):
+            remove_from_queue(job)
+        else:
+            st.caption("📌 Not submitted yet, so the job **stays in New jobs**. Click **✔️ I've applied** on it "
+                       "when you're done, or **Approve & Apply** again to continue.")
         if fill["manual_only"]:
             st.info(fill["status"])
         elif fill["error"]:
@@ -495,6 +533,81 @@ def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
         st.rerun()
 
 
+# --- CV analysis: best-fit job titles + ATS keywords ---
+with st.expander("🧭 Best-fit job titles & ATS keywords (Gemini as a senior recruiter)",
+                 expanded=bool(st.session_state.get("cv_analysis_open"))):
+    st.caption(f"Prompt: “{job_agent.CV_ANALYSIS_PROMPT}”")
+    saved = settings.get("cv_analysis") or {}
+    if st.button("Analyse my CV", type="primary", key="analyse_cv", disabled=not job_agent.gemini_available()):
+        with st.spinner("Gemini is reviewing your CV..."):
+            got = job_agent.analyse_cv_job_titles()
+        st.session_state["cv_analysis_open"] = True
+        if got:
+            saved = {"titles": got[0], "model": got[1], "at": time.strftime("%Y-%m-%d %H:%M")}
+            job_agent.save_app_settings({**job_agent.load_app_settings(), "cv_analysis": saved})
+        else:
+            st.warning("Gemini is busy or unavailable right now — try again in a minute.")
+    if not job_agent.gemini_available():
+        st.caption("Needs Gemini (set GEMINI_API_KEY in .env).")
+    for i, t in enumerate(saved.get("titles", []), 1):
+        st.markdown(f"**{i}. {t['title']}**" + (f" — {t['why']}" if t.get("why") else ""))
+        if t.get("keywords"):
+            st.markdown(" ".join(f"`{k}`" for k in t["keywords"]))
+    if saved.get("titles"):
+        st.caption(f"via {saved.get('model', 'Gemini')} · {saved.get('at', '')} — add keywords you genuinely "
+                   "have to your base CV.")
+        if st.button(f"🎯 Search for these titles (saves the '{job_sources.BEST_FIT_SET}' job preference set)",
+                     key="best_fit_prefs"):
+            cur = job_agent.load_app_settings()
+            sets = cur.get("pref_presets") or {}
+            like = next((v for k, v in sets.items() if k != job_sources.BEST_FIT_SET), cur.get("job_prefs"))
+            sets[job_sources.BEST_FIT_SET] = job_sources.best_fit_preference_set(
+                [t["title"] for t in saved["titles"]], like)
+            on = [n for n in cur.get("active_presets", []) if n in sets and n != job_sources.BEST_FIT_SET]
+            on.append(job_sources.BEST_FIT_SET)
+            cur.update(pref_presets=sets, active_presets=on,
+                       job_prefs=job_sources.merge_preference_sets([sets[n] for n in on]))
+            job_agent.save_app_settings(cur)
+            st.session_state["prefs_saved"] = job_sources.BEST_FIT_SET
+            st.rerun()
+
+# --- Master CV: XYZ achievements, weak content removed ---
+with st.expander("⭐ Master CV — XYZ achievements, nothing that hurts your chances",
+                 expanded=bool(st.session_state.get("master_open"))):
+    st.caption(f"Prompt: “{job_agent.MASTER_CV_PROMPT}” Tailored CVs and cover letters follow the same rules, "
+               "and start from this master once you switch to it.")
+    if st.button("Create master CV", type="primary", key="make_master", disabled=not job_agent.gemini_available()):
+        st.session_state["master_open"] = True
+        with st.spinner("Gemini is rewriting your CV..."):
+            path = job_agent.create_master_cv()
+        if path:
+            notes = dict(job_agent.LAST_MASTER_NOTES, at=time.strftime("%Y-%m-%d %H:%M"))
+            job_agent.save_app_settings({**job_agent.load_app_settings(), "master_cv_notes": notes})
+            settings["master_cv_notes"] = notes
+        else:
+            st.warning("Gemini is busy or unavailable right now — try again in a minute.")
+    if not job_agent.gemini_available():
+        st.caption("Needs Gemini (set GEMINI_API_KEY in .env).")
+    if os.path.exists(job_agent.MASTER_CV_PATH):
+        notes = settings.get("master_cv_notes") or {}
+        st.session_state["cv_source"] = f"master CV · {notes.get('model', 'Gemini')} · {notes.get('at', '')}"
+        show_cv(job_agent.MASTER_CV_PATH, "master")
+        if notes.get("removed"):
+            st.markdown("**Removed or cut down:**\n" + "\n".join(f"- {x}" for x in notes["removed"]))
+        if notes.get("metrics_to_add"):
+            st.markdown("**Add a real number here to make it stronger:**\n"
+                        + "\n".join(f"- {x}" for x in notes["metrics_to_add"]))
+        st.caption("Check every line is true before using it. Edit it in Word/Pages if needed, then switch.")
+        c1, c2 = st.columns(2)
+        if c1.button("✅ Use as my base CV", key="use_master", width="stretch"):
+            job_agent.use_master_as_base_cv()
+            st.success("Done — new tailored CVs and cover letters now start from the master CV. "
+                       "Your previous CV is saved as base_cv.backup.docx.")
+        if os.path.exists(job_agent.BASE_CV_BACKUP_PATH) and c2.button(
+                "↩️ Restore my previous CV", key="restore_base", width="stretch"):
+            job_agent.restore_previous_base_cv()
+            st.success("Restored your previous base CV.")
+
 # --- Demo CV preview ---
 if st.session_state.get("show_demo") or not preview_confirmed:
     with st.expander("👀 Demo CV preview — check how your tailored CV will look",
@@ -517,7 +630,8 @@ if st.session_state.get("show_demo") or not preview_confirmed:
 
 # --- Tabs ---
 tracker = job_agent.load_tracker()
-tracker_keys = {job_agent.job_key(e["company"], e["title"]) for e in tracker}
+tracker_keys = {job_agent.job_key(e["company"], e["title"]) for e in tracker if e["status"] != job_agent.UNFINISHED}
+unfinished = job_agent.unfinished_keys()
 tab_new, tab_apps = st.tabs(["📥 New jobs", f"📋 My applications ({len(tracker)})"])
 
 with tab_apps:
@@ -527,9 +641,17 @@ with tab_apps:
         for col, name in zip(cols, ["To confirm", "Applied", "Interviewing", "Offer", "Rejected"]):
             col.metric(name, counts[name])
         if counts["To confirm"]:
-            st.info(f"{counts['To confirm']} application(s) are **To confirm**: you were taken to the form but "
-                    "didn't submit through the agent. Set them to **Applied** once you've submitted, "
-                    "or **Not applied**.")
+            st.info(f"{counts['To confirm']} application(s) are **To confirm**: you started but they weren't "
+                    "submitted through the agent. They stay in 📥 New jobs until you set them to **Applied** "
+                    "(or click ✔️ I've applied there), or **Not applied**.")
+            pending_urls_now = {j["job_url"] for j in job_agent.load_pending_jobs()}
+            missing = [e for e in tracker if e["status"] == job_agent.UNFINISHED
+                       and e["job_url"] not in pending_urls_now and not e["job_url"].startswith("manual:")]
+            if missing and st.button(f"↩️ Put {len(missing)} unfinished application(s) back in New jobs",
+                                     key="restore_unfinished"):
+                n = job_agent.restore_unfinished()
+                st.success(f"{n} job(s) are back in 📥 New jobs.")
+                st.rerun()
         import pandas as pd
         df = pd.DataFrame([{"Date": e["date"], "Company": e["company"], "Role": e["title"],
                             "Status": e["status"], "Notes": e.get("notes", ""), "Link": e["job_url"],
@@ -604,6 +726,10 @@ with tab_new:
                          "🤖 Agent can auto-fill" + (" & submit" if auto_submit else ""))
                 st.markdown(f"**Source:** `{job.get('source', 'LinkedIn/Indeed (scraped)')}` &nbsp;|&nbsp; {badge}")
                 st.markdown(f"[🔗 Open Original Job Posting]({job['job_url']})")
+                started = unfinished.get(job_agent.job_key(job.get("company", ""), job.get("title", "")))
+                if started:
+                    st.warning(f"⏳ Started on {started['date']} but not submitted"
+                               + (f" — {started['notes'][-160:]}" if started.get("notes") else ""))
 
                 with st.expander("View Job Description"):
                     desc = job.get("description", "").strip()
@@ -612,11 +738,15 @@ with tab_new:
             with col2:
                 st.write("")
                 approve_clicked = st.button(
-                    "✅ Approve & Apply",
+                    "🔁 Continue applying" if started else "✅ Approve & Apply",
                     key=f"approve_{idx}_{job['job_url']}",
                     type="primary",
                     width="stretch"
                 )
+                if st.button("✔️ I've applied", key=f"applied_{idx}_{job['job_url']}", width="stretch",
+                             help="You finished the application yourself: records it as Applied and removes it here."):
+                    job_agent.mark_applied(job)
+                    st.rerun()
                 dismiss_clicked = st.button(
                     "❌ Dismiss",
                     key=f"dismiss_{idx}_{job['job_url']}",
@@ -658,5 +788,7 @@ with tab_new:
                     apply_to_job(job, idx, tailored_path=path)
 
             if dismiss_clicked:
+                if started:  # you gave up on it: no longer an unfinished application
+                    job_agent.record_application(job, "", "Not applied", "Dismissed")
                 remove_from_queue(job)
                 st.rerun()

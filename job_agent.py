@@ -266,12 +266,64 @@ def already_handled(job: dict, seen_urls: set, tracker_keys: set) -> bool:
             or job_key(job.get("company", ""), job.get("title", "")) in tracker_keys)
 
 
+UNFINISHED = "To confirm"  # started but not submitted: the job stays in New jobs until you finish or dismiss it
+
+
 def handled_sets() -> tuple[set, set]:
-    """(urls, company|title keys) of every job you've applied to, opened or dismissed."""
-    tracker = load_tracker()
+    """(urls, company|title keys) of every job you've applied to or dismissed. Applications you started
+    but didn't finish ('To confirm') don't count, so those jobs stay in New jobs."""
+    tracker = [e for e in load_tracker() if e.get("status") != UNFINISHED]
     urls = set(load_seen_jobs()) | {e.get("job_url") for e in tracker if e.get("job_url")}
     keys = {job_key(e.get("company", ""), e.get("title", "")) for e in tracker}
     return urls, keys
+
+
+def unfinished_keys() -> dict:
+    """company|title key -> tracker entry, for applications you started but haven't finished."""
+    return {job_key(e.get("company", ""), e.get("title", "")): e for e in load_tracker() if e.get("status") == UNFINISHED}
+
+
+def mark_applied(job: dict):
+    """You finished applying yourself: record it as Applied and take it out of New jobs."""
+    record_application(job, "", "Applied", "Marked as applied by you")
+    seen = load_seen_jobs()
+    seen.add(job.get("job_url"))
+    save_seen_jobs(seen)
+    save_pending_jobs([j for j in load_pending_jobs() if j.get("job_url") != job.get("job_url")])
+
+
+def restore_unfinished() -> int:
+    """Puts applications you started but didn't finish back into New jobs (they used to be removed as soon as
+    you clicked Approve). Uses the saved job details when there are any. Returns how many came back."""
+    pending = load_pending_jobs()
+    pending_urls = {j.get("job_url") for j in pending}
+    pending_keys = {job_key(j.get("company", ""), j.get("title", "")) for j in pending}
+    saved = {}
+    for f in ("pending_jobs.backup.json",):
+        try:
+            saved.update({j["job_url"]: j for j in json.load(open(f)) if j.get("job_url")})
+        except (OSError, ValueError, TypeError):
+            pass
+    seen = load_seen_jobs()
+    back = 0
+    for e in load_tracker():
+        url, key = e.get("job_url", ""), job_key(e.get("company", ""), e.get("title", ""))
+        if e.get("status") != UNFINISHED or not url or url.startswith("manual:") or url in pending_urls \
+                or key in pending_keys:
+            continue
+        job = saved.get(url) or {"title": e.get("title", ""), "company": e.get("company", ""),
+                                 "location": e.get("location", "") or "N/A", "search_region": "N/A",
+                                 "target_category": "N/A", "job_url": url, "apply_url": url, "description": "",
+                                 "source": e.get("source", "") or "Restored"}
+        pending.append(job)
+        pending_urls.add(url)
+        pending_keys.add(key)
+        seen.discard(url)
+        back += 1
+    if back:
+        save_seen_jobs(seen)
+        save_pending_jobs(pending)
+    return back
 
 
 def prune_pending_jobs() -> int:
@@ -294,7 +346,9 @@ def prune_pending_jobs() -> int:
 def job_matches_preferences(job: dict, prefs: dict | None) -> bool:
     """Used to tidy the queue after you change your job preferences."""
     job_sources.set_preferences(prefs)
-    return bool(job_sources.classify(job.get("title", ""))) and job_sources.region_wanted(job.get("search_region"))
+    return (bool(job_sources.classify(job.get("title", ""))) and job_sources.region_wanted(job.get("search_region"))
+            and (not (prefs or {}).get("english_only")
+                 or job_sources.works_in_english(job.get("title", ""), job.get("description", ""))))
 
 
 def load_app_settings() -> dict:
@@ -406,6 +460,8 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
                "home_country": settings.get("screening_profile", {}).get("country", "Sri Lanka")},
         sources=settings.get("sources"),
         jooble_key=settings.get("jooble_api_key", ""),
+        usajobs_key=settings.get("usajobs_api_key", ""),
+        usajobs_email=settings.get("usajobs_email", ""),
         force=force,
     )
     if ENABLE_JOBSPY:
@@ -696,6 +752,8 @@ def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool =
     Keep all factual {STORY["facts_to_keep"] or "experience, education, projects and certifications"} strictly accurate.
     Return ONLY a JSON object with keys: "tailored_summary" (3-4 sentences, CV style with no personal pronouns) and "highlighted_skills" (comma-separated string, most job-relevant first).
     "highlighted_skills" must only contain skills that are supported by the CV below. Do not invent tools or experience.
+    {MASTER_CV_PROMPT} For this job, that means:
+{XYZ_RULES}
     CANDIDATE'S CURRENT SKILLS: {", ".join(cv_skills)}
 
     JOB: {job_title} at {company}
@@ -741,10 +799,12 @@ def read_cover_letter(path: str) -> str:
         return ""
 
 
-def _gemini_json(prompt: str) -> tuple[dict, str] | None:
+def _gemini_json(prompt: str, label: str = "cover letter", per_call: int | None = None,
+                 total: int | None = None) -> tuple[dict, str] | None:
     """One JSON answer from the first Gemini model that responds within the time budget."""
     client = _get_client()
-    deadline = time.monotonic() + GEMINI_TOTAL_BUDGET_SECONDS
+    per_call = per_call or GEMINI_TIMEOUT_SECONDS
+    deadline = time.monotonic() + (total or GEMINI_TOTAL_BUDGET_SECONDS)
     for model in GEMINI_MODELS:
         if _model_cooldown.get(model, 0) > time.time():
             continue
@@ -754,8 +814,9 @@ def _gemini_json(prompt: str) -> tuple[dict, str] | None:
         try:
             resp = _call_with_deadline(
                 lambda: client.models.generate_content(model=model, contents=prompt,
-                                                       config={"response_mime_type": "application/json"}),
-                min(remaining, GEMINI_TIMEOUT_SECONDS))
+                                                       config={"response_mime_type": "application/json",
+                                                               "http_options": {"timeout": per_call * 1000}}),
+                min(remaining, per_call))
             return json.loads((resp.text or "").strip().removeprefix("```json").removesuffix("```").strip()), model
         except Exception as e:
             code = getattr(e, "code", None)
@@ -765,8 +826,217 @@ def _gemini_json(prompt: str) -> tuple[dict, str] | None:
                 _model_cooldown[model] = time.time() + 24 * 3600
             elif code in (500, 503, 504) or isinstance(e, TimeoutError):
                 _model_cooldown[model] = time.time() + 180
-            print(f"  [Gemini] {model} (cover letter) failed: {code or type(e).__name__}")
+            print(f"  [Gemini] {model} ({label}) failed: {code or type(e).__name__}")
     return None
+
+
+# --- Master CV: XYZ achievements, nothing that hurts your chances -------------
+MASTER_CV_PROMPT = ("Turn my resume into a strong master version that I can quickly customize for different jobs. "
+                    "Use the XYZ formula for achievements and remove anything that hurts my chances.")
+# Shared with CV tailoring and cover letters so all generated documents follow the same rules.
+XYZ_RULES = """- Write achievements with the XYZ formula (Accomplished [X] as measured by [Y], by doing [Z]), phrased
+  naturally: start with a strong past-tense verb and never write the words "Accomplished" or "as measured by".
+  Good: "Built a Flutter + Firebase app that recommends plants from soil pH readings". With a real number:
+  "Cut release defects by 30% by adding automated regression tests" (only if the 30% is in the CV).
+- Use ONLY numbers and results that are in the CV. Never invent metrics, percentages, team sizes or dates.
+  If no number exists, state what was built or delivered and its real scope (platforms, systems, users) —
+  never a vague measure like "as measured by task completion" or "project timelines".
+- Leave out anything that hurts the candidate's chances: duty lists with no outcome ("responsible for..."),
+  clichés, first-person filler, unrelated or outdated items that don't support the target roles, and
+  personal details (age, photo, marital status, religion, ID numbers)."""
+MASTER_CV_PATH = "master_cv.docx"
+BASE_CV_BACKUP_PATH = "base_cv.backup.docx"
+LAST_MASTER_NOTES: dict = {}
+
+
+def _cv_header_lines(doc) -> list[str]:
+    """Name + contact/link lines at the top of the CV (before the first section, excluding prose)."""
+    lines = []
+    for i, p in enumerate(doc.paragraphs):
+        t = p.text.strip()
+        if not t:
+            continue
+        if i and _is_heading(p):
+            break
+        if len(t) <= 120:
+            lines.append(t)
+    return lines
+
+
+def create_master_cv() -> str | None:
+    """Rewrites the base CV into master_cv.docx with Gemini (XYZ achievements, weak content removed).
+    Returns the path, or None if Gemini isn't available. Never raises. Notes go to LAST_MASTER_NOTES."""
+    global LAST_MASTER_NOTES
+    if not gemini_available():
+        return None
+    ensure_base_cv_exists()
+    base = Document(BASE_CV_PATH)
+    cv_text = _base_cv_text()
+    if not cv_text.strip():
+        return None
+    prompt = f"""Act as a senior recruiter and professional CV writer. {MASTER_CV_PROMPT}
+Rules:
+{XYZ_RULES}
+- Keep every real employer, job title, date, degree, project and certification accurate. Don't add any.
+- Professional Summary: 3-4 sentences, no personal pronouns, broad enough to customize for different roles.
+- Technical Skills: grouped by category, only skills the CV supports.
+- Experience: newest first, 2-5 XYZ bullets per role (fewer for short or unrelated roles).
+- Projects: the strongest ones, 1-2 XYZ bullets each.
+- Contact details and links are kept automatically: don't output or mention them.
+- In "removed", list what you dropped or cut down and why (short). In "metrics_to_add", list places where a
+  real number from the candidate (e.g. users, % faster, bugs fixed) would make a bullet stronger.
+Return ONLY JSON:
+{{"summary": "...", "skills": [{{"category": "...", "items": ["..."]}}],
+  "experience": [{{"title": "...", "company": "...", "location": "...", "dates": "...", "bullets": ["..."]}}],
+  "projects": [{{"name": "...", "bullets": ["..."]}}],
+  "education": [{{"degree": "...", "school": "...", "dates": "...", "details": "..."}}],
+  "certifications": ["..."], "removed": ["..."], "metrics_to_add": ["..."]}}
+
+CV:
+{cv_text[:8000]}
+"""
+    got = _gemini_json(prompt, label="master CV", per_call=60, total=150)
+    if not got or not isinstance(got[0], dict) or not got[0].get("experience"):
+        return None
+    data, model = got
+    txt = lambda v: str(v or "").strip()
+
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name, style.font.size = "Calibri", Pt(10.5)
+    header = _cv_header_lines(base) or [CANDIDATE_PROFILE.get("full_name") or "Your Name"]
+    doc.add_heading(header[0], level=0)
+    if header[1:]:
+        doc.add_paragraph("\n".join(header[1:]))
+
+    doc.add_heading("Professional Summary", level=1)
+    doc.add_paragraph(txt(data.get("summary")))
+
+    doc.add_heading("Technical Skills", level=1)
+    skills = data.get("skills") or []
+    if isinstance(skills, str):
+        doc.add_paragraph(skills)
+    for group in skills if isinstance(skills, list) else []:
+        if isinstance(group, dict):
+            items = ", ".join(txt(x) for x in group.get("items") or [] if txt(x))
+            line = f"{txt(group.get('category'))}: {items}" if txt(group.get("category")) else items
+        else:
+            line = txt(group)
+        if line:
+            doc.add_paragraph(line)
+
+    doc.add_heading("Experience", level=1)
+    for job in data.get("experience") or []:
+        if not isinstance(job, dict):
+            continue
+        p = doc.add_paragraph()
+        p.add_run(txt(job.get("title"))).bold = True
+        where = ", ".join(x for x in (txt(job.get("company")), txt(job.get("location"))) if x)
+        rest = " | ".join(x for x in (where, txt(job.get("dates"))) if x)
+        if rest:
+            p.add_run(f" — {rest}")
+        for b in job.get("bullets") or []:
+            if txt(b):
+                doc.add_paragraph(txt(b), style="List Bullet")
+
+    if data.get("projects"):
+        doc.add_heading("Projects", level=1)
+        for proj in data["projects"]:
+            if not isinstance(proj, dict):
+                continue
+            doc.add_paragraph().add_run(txt(proj.get("name"))).bold = True
+            for b in proj.get("bullets") or []:
+                if txt(b):
+                    doc.add_paragraph(txt(b), style="List Bullet")
+
+    if data.get("education"):
+        doc.add_heading("Education", level=1)
+        for ed in data["education"]:
+            if isinstance(ed, dict):
+                p = doc.add_paragraph()
+                p.add_run(txt(ed.get("degree"))).bold = True
+                line2 = " | ".join(x for x in (txt(ed.get("school")), txt(ed.get("dates"))) if x)
+                if line2:
+                    p.add_run(f"\n{line2}")
+                if txt(ed.get("details")):
+                    p.add_run(f"\n{txt(ed.get('details'))}")
+            elif txt(ed):
+                doc.add_paragraph(txt(ed))
+
+    certs = [txt(c) for c in data.get("certifications") or [] if txt(c)]
+    if certs:
+        doc.add_heading("Certifications", level=1)
+        for c in certs:
+            doc.add_paragraph(c, style="List Bullet")
+
+    doc.save(MASTER_CV_PATH)
+    LAST_MASTER_NOTES = {"model": model,
+                         # contact details are always kept (header copied from your CV), so don't report them
+                         "removed": [txt(x) for x in data.get("removed") or [] if txt(x) and not re.search(
+                             r"phone|e-?mail|contact|address|postal|linkedin|links?\b", txt(x), re.I)],
+                         "metrics_to_add": [txt(x) for x in data.get("metrics_to_add") or [] if txt(x)]}
+    return os.path.abspath(MASTER_CV_PATH)
+
+
+def use_master_as_base_cv() -> bool:
+    """Makes master_cv.docx the base CV that tailoring and cover letters start from (old one backed up)."""
+    if not os.path.exists(MASTER_CV_PATH):
+        return False
+    import shutil
+    if os.path.exists(BASE_CV_PATH):
+        shutil.copyfile(BASE_CV_PATH, BASE_CV_BACKUP_PATH)
+    shutil.copyfile(MASTER_CV_PATH, BASE_CV_PATH)
+    return True
+
+
+def restore_previous_base_cv() -> bool:
+    if not os.path.exists(BASE_CV_BACKUP_PATH):
+        return False
+    import shutil
+    shutil.copyfile(BASE_CV_BACKUP_PATH, BASE_CV_PATH)
+    os.remove(BASE_CV_BACKUP_PATH)
+    return True
+
+
+# --- CV analysis: best-fit job titles + ATS keywords ---------------------------
+CV_ANALYSIS_PROMPT = ("Act as a senior recruiter. Analyse my resume and list the best job titles I'm best qualified for. "
+                      "For each, give me the most important ATS keywords recruiters look for.")
+
+
+def analyse_cv_job_titles() -> tuple[list[dict], str] | None:
+    """Asks Gemini (as a senior recruiter) which job titles the base CV fits best, with ATS keywords for each.
+    Returns ([{"title", "why", "keywords": [...]}, ...], model) or None if Gemini isn't available. Never raises."""
+    if not gemini_available():
+        return None
+    ensure_base_cv_exists()
+    cv_text = _base_cv_text()
+    if not cv_text.strip():
+        return None
+    prompt = f"""{CV_ANALYSIS_PROMPT}
+Rules:
+- 5 to 8 job titles, best fit first, using the exact titles recruiters post on job boards.
+- Base the fit only on the resume below; don't assume experience it doesn't show.
+- For each title: one sentence on why it fits, and 10-15 ATS keywords (skills, tools, certifications,
+  methodologies) recruiters filter on for that title, most important first.
+Return ONLY JSON: {{"titles": [{{"title": "...", "why": "...", "keywords": ["...", "..."]}}]}}
+
+RESUME:
+{cv_text[:6000]}
+"""
+    got = _gemini_json(prompt, label="CV analysis")
+    if not got:
+        return None
+    data, model = got
+    items = data.get("titles") if isinstance(data, dict) else data
+    titles = []
+    for t in items or []:
+        if isinstance(t, dict) and str(t.get("title", "")).strip():
+            kws = t.get("keywords") or []
+            if isinstance(kws, str):
+                kws = kws.split(",")
+            titles.append({"title": str(t["title"]).strip(), "why": str(t.get("why", "")).strip(),
+                           "keywords": [str(k).strip() for k in kws if str(k).strip()]})
+    return (titles, model) if titles else None
 
 
 def _offline_cover_letter(job_title: str, company: str) -> list[str]:
@@ -802,6 +1072,7 @@ Rules:
 - Paragraph 1: the role and the strongest reason they fit. Paragraph 2-3: 2-3 concrete CV examples tied to
   this job's requirements. Last paragraph: why {company} specifically, and a short close.
 - No greeting line, no sign-off, no placeholders like [Company], no clichés ("I am writing to express").
+{XYZ_RULES}
 Return ONLY JSON: {{"paragraphs": ["...", "..."]}}
 
 JOB DESCRIPTION: {description[:3500]}
@@ -1689,9 +1960,12 @@ def run_agent():
                 )
                 print(f"CV tailored via: {LAST_TAILOR_SOURCE}")
                 res = auto_fill_application(job.get("apply_url") or job["job_url"], tailored_path)
-                record_application(job, tailored_path, "Applied" if res.get("submitted") else "To confirm",
+                record_application(job, tailored_path, "Applied" if res.get("submitted") else UNFINISHED,
                                    res.get("status", ""))
-            
+                if not res.get("submitted"):
+                    print("Not submitted: the job stays in your list. Mark it Applied in the dashboard when done.")
+                    continue
+
             seen_urls.add(job["job_url"])
             save_seen_jobs(seen_urls)
             remaining_pending = [j for j in remaining_pending if j["job_url"] != job["job_url"]]

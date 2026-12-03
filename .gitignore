@@ -18,6 +18,8 @@ seen_jobs.json
 .rates_cache.json
 learned_answers.json
 base_cv.docx
+base_cv.backup.docx
+master_cv.docx
 CV_*.docx
 CoverLetter_*.docx
 previews/

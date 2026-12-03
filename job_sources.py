@@ -48,6 +48,7 @@ DEFAULT_PREFS = {
     "regions": ["Sri Lanka", "US", "Singapore", "Australia", "New Zealand", "Europe (UK)", "Europe (Germany)",
                 "Europe (Netherlands)", "Europe (Ireland)"],
     "include_remote": True,
+    "english_only": False,  # skip jobs written in another language or that require a language other than English
     "max_age_days": int(os.environ.get("JOB_MAX_AGE_DAYS", "21")),
     "adzuna_queries": ["security analyst", "SOC analyst", "mobile application security"],  # search phrases
     "home_country": "Sri Lanka",   # remote jobs are kept only if open to people here (or in your chosen regions)
@@ -55,7 +56,8 @@ DEFAULT_PREFS = {
 
 # Sources that cover ALL employers. Key-less ones are on by default.
 DEFAULT_SOURCES = {"company_boards": True, "himalayas": True, "remotive": True, "jobicy": True,
-                   "weworkremotely": True, "workingnomads": True, "arbeitnow": True, "adzuna": True, "jooble": True}
+                   "weworkremotely": True, "workingnomads": True, "arbeitnow": True, "adzuna": True, "jooble": True,
+                   "gov_sweden": True, "gov_germany": True, "gov_singapore": True, "usajobs": True}
 SOURCE_LABELS = {
     "company_boards": "Company career boards you list (Greenhouse/Lever/Ashby)",
     "himalayas": "Himalayas — remote jobs, all companies",
@@ -64,8 +66,12 @@ SOURCE_LABELS = {
     "weworkremotely": "We Work Remotely — remote jobs, all companies",
     "workingnomads": "Working Nomads — remote jobs, all companies",
     "arbeitnow": "Arbeitnow — Europe (mostly Germany), all companies",
-    "adzuna": "Adzuna — US/UK/EU/AU/NZ/SG/CA/IN, all companies (free key)",
-    "jooble": "Jooble — 60+ countries incl. Sri Lanka, all companies (free key)",
+    "adzuna": "Adzuna — US/UK/DE/NL/FR/ES/IT/PL/AT/BE/CH/AU/NZ/SG/CA/IN/ZA, all companies (free key)",
+    "jooble": "Jooble — 60+ countries incl. all of Europe and Sri Lanka, all companies (free key)",
+    "gov_sweden": "🏛️ Arbetsförmedlingen (Swedish government job service) — when Sweden is picked",
+    "gov_germany": "🏛️ Bundesagentur für Arbeit (German government job service) — when Germany is picked",
+    "gov_singapore": "🏛️ MyCareersFuture (Singapore government job portal) — when Singapore is picked",
+    "usajobs": "🏛️ USAJOBS (US federal government jobs; most need US citizenship) — when US is picked (free key)",
 }
 MIN_HOURS_BETWEEN_FETCHES = 3  # be polite to the free APIs
 CACHE_FILE = ".source_cache.json"
@@ -77,7 +83,7 @@ ADZUNA_CODES = {"US": "us", "Europe (UK)": "gb", "Europe (Germany)": "de", "Euro
                 "Australia": "au", "New Zealand": "nz", "Singapore": "sg", "Canada": "ca", "India": "in",
                 "Europe (France)": "fr", "Europe (Spain)": "es", "Europe (Poland)": "pl",
                 "Europe (Switzerland)": "ch", "Europe (Austria)": "at", "Europe (Belgium)": "be",
-                "Europe (Italy)": "it"}
+                "Europe (Italy)": "it", "South Africa": "za"}
 
 _prefs: dict = {}  # active preferences, set by set_preferences()
 
@@ -127,9 +133,46 @@ def merge_preference_sets(sets: list[dict]) -> dict:
         "tracks": tracks, "role_words": [], "exclude": [],
         "regions": uniq(r for s in sets for r in s["regions"]),
         "include_remote": any(s["include_remote"] for s in sets),
+        "english_only": any(s.get("english_only") for s in sets),
         "max_age_days": max(int(s["max_age_days"]) for s in sets),
         "adzuna_queries": uniq(q for s in sets for q in s["adzuna_queries"]),
     }
+
+
+BEST_FIT_SET = "Best-fit titles"
+
+
+def titles_to_tracks(titles: list[str]) -> list[dict]:
+    """Turns job titles (e.g. from the CV analysis) into job-type tracks whose keywords match real job-board
+    titles: "Associate Software Engineer" -> software engineer/developer, "Mobile Application Developer" ->
+    mobile developer/engineer, mobile application developer/engineer. Titles that add nothing new are merged."""
+    swap = {"developer": "engineer", "engineer": "developer"}
+    tracks, seen = [], set()
+    for title in titles:
+        base = re.sub(r"\s+", " ", str(title).lower()).strip()
+        base = re.sub(r"^(associate|junior|jr\.?|graduate|entry[- ]level|trainee|mid[- ]level)\s+", "", base)
+        forms = {base, re.sub(r"\s(application|applications|app)\s", " ", base)}
+        words = set()
+        for f in forms:
+            words.add(f)
+            last = f.rsplit(" ", 1)
+            if len(last) == 2 and last[1] in swap and "support" not in f:
+                words.add(f"{last[0]} {swap[last[1]]}")
+        new = sorted(w for w in words if w and w not in seen)
+        seen.update(words)
+        if new:
+            tracks.append({"name": str(title).strip(), "keywords": sorted(new, key=len)})
+    return tracks
+
+
+def best_fit_preference_set(titles: list[str], like: dict | None = None) -> dict:
+    """A preference set for the given titles, copying countries, skip words, age and remote from `like`."""
+    like = {**DEFAULT_PREFS, **(like or {})}
+    roles = list(dict.fromkeys(list(like["role_words"]) + ["developer", "programmer"])) if like["role_words"] else []
+    return {"tracks": titles_to_tracks(titles), "role_words": roles, "exclude": list(like["exclude"]),
+            "regions": list(like["regions"]), "include_remote": like["include_remote"],
+            "english_only": like.get("english_only", False), "max_age_days": like["max_age_days"],
+            "adzuna_queries": [str(t).strip() for t in titles if str(t).strip()]}
 
 
 # --- Location -> region -----------------------------------------------------
@@ -148,25 +191,91 @@ REGION_KEYWORDS = [
     ("Canada", ["canada", "toronto", "vancouver", "montreal", "ottawa", "calgary", "waterloo"]),
     ("India", ["india", "bangalore", "bengaluru", "hyderabad", "pune", "mumbai", "delhi", "chennai", "gurgaon",
                "gurugram", "noida"]),
-    ("Europe (France)", ["france", "paris", "lyon"]),
-    ("Europe (Spain)", ["spain", "madrid", "barcelona"]),
-    ("Europe (Poland)", ["poland", "warsaw", "krakow", "kraków", "wroclaw", "wrocław"]),
-    ("Europe (Switzerland)", ["switzerland", "zurich", "zürich", "geneva"]),
-    ("Europe (Austria)", ["austria", "vienna"]),
-    ("Europe (Belgium)", ["belgium", "brussels", "ghent", "leuven"]),
-    ("Europe (Italy)", ["italy", "milan", "rome"]),
+    ("Europe (France)", ["france", "paris", "lyon", "toulouse", "lille", "sophia antipolis"]),
+    ("Europe (Spain)", ["spain", "madrid", "barcelona", "valencia", "malaga", "málaga", "seville"]),
+    ("Europe (Poland)", ["poland", "warsaw", "krakow", "kraków", "wroclaw", "wrocław", "gdansk", "gdańsk", "poznan"]),
+    ("Europe (Switzerland)", ["switzerland", "zurich", "zürich", "geneva", "lausanne", "basel", "bern"]),
+    ("Europe (Austria)", ["austria", "vienna", "wien", "graz", "linz"]),
+    ("Europe (Belgium)", ["belgium", "brussels", "ghent", "leuven", "antwerp"]),
+    ("Europe (Italy)", ["italy", "milan", "milano", "rome", "turin", "torino", "bologna"]),
+    ("Europe (Portugal)", ["portugal", "lisbon", "lisboa", "porto", "braga", "coimbra"]),
+    ("Europe (Sweden)", ["sweden", "stockholm", "gothenburg", "göteborg", "malmö", "malmo", "uppsala"]),
+    ("Europe (Denmark)", ["denmark", "copenhagen", "københavn", "aarhus", "odense"]),
+    ("Europe (Norway)", ["norway", "oslo", "trondheim", "stavanger"]),
+    ("Europe (Finland)", ["finland", "helsinki", "espoo", "tampere", "oulu"]),
+    ("Europe (Iceland)", ["iceland", "reykjavik", "reykjavík"]),
+    ("Europe (Estonia)", ["estonia", "tallinn", "tartu"]),
+    ("Europe (Latvia)", ["latvia", "riga"]),
+    ("Europe (Lithuania)", ["lithuania", "vilnius", "kaunas"]),
+    ("Europe (Luxembourg)", ["luxembourg"]),
+    ("Europe (Malta)", ["malta", "valletta", "sliema"]),
+    ("Europe (Cyprus)", ["cyprus", "limassol", "nicosia", "larnaca"]),
+    ("Europe (Czechia)", ["czechia", "czech republic", "prague", "praha", "brno"]),
+    ("Europe (Slovakia)", ["slovakia", "bratislava", "kosice", "košice"]),
+    ("Europe (Hungary)", ["hungary", "budapest"]),
+    ("Europe (Romania)", ["romania", "bucharest", "cluj", "iasi", "iași", "timisoara"]),
+    ("Europe (Bulgaria)", ["bulgaria", "sofia", "plovdiv"]),
+    ("Europe (Greece)", ["greece", "thessaloniki", "athens, greece"]),
+    ("Europe (Croatia)", ["croatia", "zagreb", "split, croatia"]),
+    ("Europe (Slovenia)", ["slovenia", "ljubljana"]),
+    ("Europe (Serbia)", ["serbia", "belgrade", "novi sad"]),
+    ("Europe (Ukraine)", ["ukraine", "kyiv", "kiev", "lviv", "kharkiv"]),
+    ("Turkey", ["turkey", "türkiye", "turkiye", "istanbul", "ankara"]),
     ("Israel", ["israel", "tel aviv", "herzliya"]),
     ("UAE", ["united arab emirates", "uae", "dubai", "abu dhabi"]),
+    ("Qatar", ["qatar", "doha"]),
+    ("Saudi Arabia", ["saudi arabia", "riyadh", "jeddah"]),
     ("Japan", ["japan", "tokyo"]),
+    ("Hong Kong", ["hong kong"]),
+    ("Malaysia", ["malaysia", "kuala lumpur", "penang"]),
+    ("Philippines", ["philippines", "manila", "makati", "cebu"]),
+    ("South Africa", ["south africa", "cape town", "johannesburg"]),
     ("US", ["united states", "usa", "u.s.", "us-remote", "remote - us", "remote, us", "remote (us", "(us)", ", us"]),
 ]
 ALL_REGIONS = [r for r, _ in REGION_KEYWORDS]
+EUROPE = [r for r in ALL_REGIONS if r.startswith("Europe (")]
+
+# Quick picks in the dashboard: each adds a whole group of countries at once.
+COUNTRY_GROUPS = {
+    "English-friendly Europe": [  # tech jobs there are very often advertised and done in English
+        "Europe (UK)", "Europe (Ireland)", "Europe (Netherlands)", "Europe (Germany)", "Europe (Sweden)",
+        "Europe (Denmark)", "Europe (Norway)", "Europe (Finland)", "Europe (Estonia)", "Europe (Latvia)",
+        "Europe (Lithuania)", "Europe (Luxembourg)", "Europe (Malta)", "Europe (Cyprus)", "Europe (Switzerland)",
+        "Europe (Portugal)", "Europe (Spain)", "Europe (Poland)", "Europe (Czechia)", "Europe (Belgium)",
+        "Europe (Austria)", "Europe (Iceland)"],
+    "All of Europe": EUROPE,
+    "English-speaking countries": ["US", "Europe (UK)", "Europe (Ireland)", "Canada", "Australia", "New Zealand",
+                                   "Singapore", "Europe (Malta)", "South Africa", "Philippines", "India"],
+    "Asia-Pacific": ["Sri Lanka", "Singapore", "Australia", "New Zealand", "India", "Japan", "Hong Kong",
+                     "Malaysia", "Philippines"],
+    "Middle East": ["UAE", "Qatar", "Saudi Arabia", "Israel", "Turkey"],
+}
+
+
+def _word_rx(w: str) -> str:
+    """Whole-word match for plain names ('india' must not match 'Indiana'); punctuated patterns stay as they are."""
+    e = re.escape(w)
+    return (r"(?<![a-z])" if w[:1].isalpha() else "") + e + (r"(?![a-z])" if w[-1:].isalpha() else "")
+
+
+REGION_RX = [(r, re.compile("|".join(_word_rx(w) for w in words))) for r, words in REGION_KEYWORDS]
+
+
+def place_name(region: str) -> str:
+    """'Europe (Sweden)' -> 'Sweden', 'US' -> 'USA' (what search sites understand as a location)."""
+    m = re.fullmatch(r"Europe \((.+)\)", region)
+    name = m.group(1) if m else region
+    return {"UK": "United Kingdom", "US": "USA", "UAE": "United Arab Emirates", "Czechia": "Czech Republic"}.get(
+        name, name)
 
 
 def region_for(location: str) -> str | None:
     loc = f" {location.lower()} "
-    for region, words in REGION_KEYWORDS:
-        if any(w in loc for w in words):
+    for region, rx in REGION_RX:
+        if rx.search(loc):
+            return region
+    for region in _prefs.get("regions", []):  # your own extra countries/cities, matched by name
+        if region not in ALL_REGIONS and region.strip() and re.search(_word_rx(region.strip().lower()), loc):
             return region
     if re.search(r",\s*(" + "|".join(US_STATES) + r")\b", location):
         return "US"
@@ -263,6 +372,8 @@ def _make_job(title, company, location, job_url, description, source, apply_url=
                 break
     if not region_wanted(region):
         return None
+    if _prefs.get("english_only") and not works_in_english(title, description):
+        return None
     return {
         "title": title.strip(),
         "company": company,
@@ -274,6 +385,53 @@ def _make_job(title, company, location, job_url, description, source, apply_url=
         "description": description,
         "source": source,
     }
+
+
+# --- English-only filter -----------------------------------------------------
+_EN_WORDS = set("the and to of for with you your we our are is in on will be as this that or an".split())
+_OTHER_WORDS = set(("und der die das mit für wir sie ist ein eine bei auf zu den von "      # German
+                    "et le la les des pour avec vous nous est une dans sur du "            # French
+                    "en het een van voor met wij jij zijn bij naar "                       # Dutch
+                    "y el los las para con por una que del su "                            # Spanish
+                    "och att för med som är vi det till av på "                            # Swedish
+                    "og til med som er vi af på "                                       # Danish/Norwegian
+                    "il di con che una sono della nel "                                # Italian
+                    "os para uma não da em "                                 # Portuguese
+                    "na dla jest się oraz "                                          # Polish
+                    "ja ning sekä tai että "                                    # Estonian/Finnish
+                    "az és hogy egy "                                                    # Hungarian
+                    "și pentru cu este în").split())                                       # Romanian
+OTHER_LANGUAGES = (r"german|deutsch|french|fran[cç]ais|dutch|nederlands|flemish|spanish|espa[nñ]ol|italian|"
+                   r"portuguese|polish|swedish|danish|norwegian|finnish|estonian|latvian|lithuanian|czech|slovak|"
+                   r"hungarian|romanian|bulgarian|greek|croatian|serbian|slovenian|ukrainian|russian|turkish|"
+                   r"arabic|hebrew|japanese|mandarin|chinese|cantonese|korean|malay|bahasa|icelandic")
+_NEEDS_LANG = re.compile(
+    rf"(?:fluen\w*|native|mother tongue|business[- ]level|professional|proficien\w*|excellent|strong|"
+    rf"good|full|working|(?:c1|c2|b2)(?:[- ]level)?)\s+(?:written and (?:spoken|oral)\s+|spoken and written\s+|"
+    rf"command of\s+|knowledge of\s+|skills in\s+|in\s+)?(?:the\s+)?(?:english and\s+)?({OTHER_LANGUAGES})"
+    rf"|(?<![a-z])({OTHER_LANGUAGES})\s+(?:\(?(?:c1|c2|b2)\)?|is (?:a )?(?:must|required|mandatory|essential)|"
+    rf"(?:language )?(?:skills )?(?:required|mandatory|essential)|speaker)"
+    rf"|(?:deutschkenntnisse|sprachkenntnisse|flie[sß]end(?:e|es)? deutsch|maîtrise du français)", re.I)
+_OPTIONAL = re.compile(r"plus|advantage|nice to have|bonus|beneficial|desirable|preferred|asset|not required|"
+                       r"helpful|welcome|is a benefit|not a must|optional", re.I)
+
+
+def works_in_english(title: str, description: str) -> bool:
+    """False when the posting is written in another language, or asks for another language as a requirement
+    ('fluent German required', 'Dutch (C1)'); a language that is only 'a plus' is fine."""
+    text = f"{title}\n{description or ''}"
+    words = re.findall(r"[a-zà-ÿąćęłńóśźżčďěňřšťůžőűăâîșțäöüß]+", text.lower())
+    if len(words) >= 30:
+        en = sum(w in _EN_WORDS for w in words)
+        other = sum(w in _OTHER_WORDS and w not in _EN_WORDS for w in words)
+        if other > en:
+            return False
+    for m in _NEEDS_LANG.finditer(text):
+        sentence_end = re.search(r"[.!?\n;]", text[m.end():])
+        rest = text[m.end(): m.end() + (sentence_end.start() if sentence_end else 120)]
+        if not _OPTIONAL.search(rest) and not _OPTIONAL.search(text[max(0, m.start() - 40): m.start()]):
+            return False
+    return True
 
 
 # --- Sources -----------------------------------------------------------------
@@ -493,16 +651,10 @@ def fetch_arbeitnow() -> list[dict]:
     return jobs
 
 
-JOOBLE_LOCATIONS = {"US": "USA", "Europe (UK)": "United Kingdom", "Europe (Germany)": "Germany",
-                    "Europe (Netherlands)": "Netherlands", "Europe (Ireland)": "Ireland", "Europe (France)": "France",
-                    "Europe (Spain)": "Spain", "Europe (Poland)": "Poland", "Europe (Switzerland)": "Switzerland",
-                    "Europe (Austria)": "Austria", "Europe (Belgium)": "Belgium", "Europe (Italy)": "Italy"}
-
-
 def fetch_jooble(api_key: str) -> list[dict]:
     jobs = []
     for region in _prefs["regions"]:
-        place = JOOBLE_LOCATIONS.get(region, region)
+        place = place_name(region)
         for q in _prefs["adzuna_queries"]:
             r = requests.post(f"https://jooble.org/api/{api_key}", json={"keywords": q, "location": place, "page": 1},
                               timeout=TIMEOUT, headers={"User-Agent": USER_AGENT})
@@ -521,6 +673,176 @@ def fetch_jooble(api_key: str) -> list[dict]:
     return jobs
 
 
+# --- Government job services (official public APIs) -----------------------------
+def _wants(region: str) -> bool:
+    return region in _prefs["regions"]
+
+
+def fetch_gov_sweden() -> list[dict]:
+    """Arbetsförmedlingen's open JobSearch API (no key). Many tech ads there are written in English."""
+    if not _wants("Europe (Sweden)"):
+        return []
+    jobs = []
+    since = datetime.now(timezone.utc).timestamp() - int(_prefs["max_age_days"]) * 86400
+    for q in _prefs["adzuna_queries"]:
+        data = _get("https://jobsearch.api.jobtechdev.se/search", q=q, limit=50,
+                    **{"published-after": datetime.fromtimestamp(since).strftime("%Y-%m-%dT%H:%M:%S")})
+        for j in data.get("hits", []):
+            addr = j.get("workplace_address") or {}
+            loc = ", ".join(x for x in (addr.get("city") or addr.get("municipality"), "Sweden") if x)
+            apply = (j.get("application_details") or {}).get("url")
+            job = _make_job(j.get("headline", ""), (j.get("employer") or {}).get("name") or "Unknown Company", loc,
+                            j.get("webpage_url"), (j.get("description") or {}).get("text", ""),
+                            "Arbetsförmedlingen (gov)", apply_url=apply)
+            if job:
+                jobs.append(job)
+        time.sleep(0.3)
+    return jobs
+
+
+def _ba_details(ref: str) -> dict:
+    import base64
+    try:
+        r = requests.get("https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobdetails/"
+                         + base64.b64encode(ref.encode()).decode(), timeout=TIMEOUT,
+                         headers={"User-Agent": USER_AGENT, "X-API-Key": "jobboerse-jobsuche"})
+        time.sleep(0.1)
+        return r.json() if r.ok else {}
+    except (requests.RequestException, ValueError):
+        return {}
+
+
+def fetch_gov_germany() -> list[dict]:
+    """Bundesagentur für Arbeit job search (public API key used by its own website). Most ads are German;
+    tick 'Only jobs I can do in English' to drop the ones that need German."""
+    if not _wants("Europe (Germany)"):
+        return []
+    jobs = []
+    for q in _prefs["adzuna_queries"]:
+        r = requests.get("https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs",
+                         params={"was": q, "size": 50, "angebotsart": 1,
+                                 "veroeffentlichtseit": min(int(_prefs["max_age_days"]), 100)},
+                         headers={"User-Agent": USER_AGENT, "X-API-Key": "jobboerse-jobsuche"}, timeout=TIMEOUT)
+        r.raise_for_status()
+        for j in r.json().get("ergebnisliste") or r.json().get("stellenangebote") or []:
+            ref = j.get("referenznummer") or j.get("refnr")
+            if not ref:
+                continue
+            places = j.get("stellenlokationen") or [{"adresse": j.get("arbeitsort") or {}}]
+            city = ((places[0] or {}).get("adresse") or {}).get("ort", "")
+            url = f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}"
+            title = j.get("stellenangebotsTitel") or j.get("titel") or ""
+            loc = f"{city}, Germany" if city else "Germany"
+            if not classify(title) or not region_wanted(region_for(loc)):
+                continue
+            details = _ba_details(ref)  # the search list has no description: fetch it for jobs that match
+            partner = details.get("allianzpartnerUrl") or j.get("externeUrl")
+            if partner and not partner.startswith("http"):
+                partner = f"https://{partner}"
+            job = _make_job(title, j.get("firma") or "Unknown Company", loc, url,
+                            _clean_html(details.get("stellenangebotsBeschreibung", "")),
+                            "Bundesagentur für Arbeit (gov)", apply_url=partner or url)
+            if job:
+                jobs.append(job)
+        time.sleep(0.3)
+    return jobs
+
+
+def fetch_gov_singapore() -> list[dict]:
+    """MyCareersFuture, the Singapore government's job portal (no key)."""
+    if not _wants("Singapore"):
+        return []
+    jobs = []
+    for q in _prefs["adzuna_queries"]:
+        data = _get("https://api.mycareersfuture.gov.sg/v2/jobs", search=q, limit=50, page=0, sortBy="new_posting_date")
+        for j in data.get("results", []):
+            meta = j.get("metadata") or {}
+            if _too_old(_parse_iso(meta.get("newPostingDate"))):
+                continue
+            company = (j.get("hiringCompany") or j.get("postedCompany") or {}).get("name") or "Unknown Company"
+            url = meta.get("jobDetailsUrl") or f"https://www.mycareersfuture.gov.sg/job/{j.get('uuid')}"
+            job = _make_job(j.get("title", ""), company.title(), "Singapore", url,
+                            _clean_html(j.get("description", "")), "MyCareersFuture (gov)")
+            if job:
+                jobs.append(job)
+        time.sleep(0.3)
+    return jobs
+
+
+def fetch_usajobs(api_key: str, email: str) -> list[dict]:
+    """USAJOBS, the US federal government's job site (free key: https://developer.usajobs.gov/apirequest/).
+    Its rules ask for the email you registered with in the User-Agent header."""
+    if not _wants("US"):
+        return []
+    jobs = []
+    headers = {"Host": "data.usajobs.gov", "User-Agent": email, "Authorization-Key": api_key}
+    for q in _prefs["adzuna_queries"]:
+        r = requests.get("https://data.usajobs.gov/api/search", headers=headers, timeout=TIMEOUT,
+                         params={"Keyword": q, "ResultsPerPage": 50, "DatePosted": min(int(_prefs["max_age_days"]), 60)})
+        r.raise_for_status()
+        for item in (r.json().get("SearchResult") or {}).get("SearchResultItems", []):
+            d = item.get("MatchedObjectDescriptor") or {}
+            details = (d.get("UserArea") or {}).get("Details") or {}
+            loc = d.get("PositionLocationDisplay") or ""
+            if not region_for(loc):
+                loc = f"{loc}, United States" if loc else "United States"
+            job = _make_job(d.get("PositionTitle", ""), d.get("OrganizationName") or "US Government", loc,
+                            d.get("PositionURI"), details.get("JobSummary", ""), "USAJOBS (gov)",
+                            apply_url=(d.get("ApplyURI") or [None])[0])
+            if job:
+                jobs.append(job)
+        time.sleep(0.3)
+    return jobs
+
+
+# Official government job portals without an API: shown as search links in the dashboard.
+GOV_PORTALS = {
+    "US": [("USAJOBS", "https://www.usajobs.gov/Search/Results?k={q}")],
+    "Europe (UK)": [("Civil Service Jobs", "https://www.civilservicejobs.service.gov.uk/"),
+                    ("Find a job (DWP)", "https://findajob.dwp.gov.uk/search?q={q}")],
+    "Europe (Ireland)": [("publicjobs.ie", "https://www.publicjobs.ie/")],
+    "Europe (Germany)": [("Bundesagentur für Arbeit", "https://www.arbeitsagentur.de/jobsuche/suche?was={q}"),
+                         ("service.bund.de", "https://www.service.bund.de/")],
+    "Europe (Netherlands)": [("Werken voor Nederland", "https://www.werkenvoornederland.nl/")],
+    "Europe (France)": [("France Travail", "https://candidat.francetravail.fr/offres/recherche?motsCles={q}"),
+                        ("Choisir le service public", "https://choisirleservicepublic.gouv.fr/")],
+    "Europe (Sweden)": [("Platsbanken", "https://arbetsformedlingen.se/platsbanken/annonser?q={q}")],
+    "Europe (Norway)": [("arbeidsplassen.no (NAV)", "https://arbeidsplassen.nav.no/stillinger?q={q}")],
+    "Europe (Denmark)": [("Jobnet", "https://job.jobnet.dk/")],
+    "Europe (Finland)": [("Työmarkkinatori", "https://tyomarkkinatori.fi/")],
+    "Europe (Switzerland)": [("Job-Room", "https://www.job-room.ch/")],
+    "Europe (Austria)": [("AMS eJob-Room", "https://jobs.ams.at/")],
+    "Europe (Poland)": [("Praca.gov.pl", "https://oferty.praca.gov.pl/")],
+    "Europe (Portugal)": [("IEFP", "https://www.iefp.pt/")],
+    "Europe (Luxembourg)": [("ADEM", "https://adem.public.lu/")],
+    "Europe (Malta)": [("Jobsplus", "https://jobsplus.gov.mt/")],
+    "Europe (Estonia)": [("Töötukassa", "https://www.tootukassa.ee/")],
+    "Canada": [("Job Bank", "https://www.jobbank.gc.ca/jobsearch/jobsearch?searchstring={q}"),
+               ("GC Jobs (federal)", "https://www.canada.ca/en/services/jobs/opportunities/government.html")],
+    "Australia": [("APSjobs (federal)", "https://www.apsjobs.gov.au/"),
+                  ("Workforce Australia", "https://www.workforceaustralia.gov.au/")],
+    "New Zealand": [("jobs.govt.nz", "https://jobs.govt.nz/")],
+    "Singapore": [("MyCareersFuture", "https://www.mycareersfuture.gov.sg/search?search={q}"),
+                  ("Careers@Gov", "https://www.careers.gov.sg/")],
+    "India": [("National Career Service", "https://www.ncs.gov.in/")],
+    "Japan": [("Hello Work", "https://www.hellowork.mhlw.go.jp/")],
+}
+EU_PORTALS = [("EURES (EU job mobility portal)", "https://eures.europa.eu/"),
+              ("EU Careers (EU institutions)", "https://eu-careers.europa.eu/")]
+
+
+def gov_portals(regions: list[str], query: str = "") -> list[tuple[str, str, str]]:
+    """(country, site name, URL) for the government job portals of your countries."""
+    from urllib.parse import quote_plus
+    out = []
+    for r in regions:
+        for name, url in GOV_PORTALS.get(r, []):
+            out.append((place_name(r), name, url.replace("{q}", quote_plus(query))))
+    if any(r in EUROPE for r in regions):
+        out += [("Europe", n, u) for n, u in EU_PORTALS]
+    return out
+
+
 def _recently_fetched(name: str) -> bool:
     import json
     try:
@@ -536,7 +858,7 @@ def _recently_fetched(name: str) -> bool:
 
 def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str = "", log=print,
               prefs: dict | None = None, sources: dict | None = None, jooble_key: str = "",
-              force: bool = False) -> list[dict]:
+              force: bool = False, usajobs_key: str = "", usajobs_email: str = "") -> list[dict]:
     """Collects jobs from every enabled source. A failing source is skipped, never fatal.
     Key-less public APIs are checked at most every few hours (force=True ignores that)."""
     set_preferences(prefs)
@@ -547,7 +869,8 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
 
     for name, fn in (("himalayas", fetch_himalayas), ("remotive", fetch_remotive), ("jobicy", fetch_jobicy),
                      ("weworkremotely", fetch_weworkremotely), ("workingnomads", fetch_workingnomads),
-                     ("arbeitnow", fetch_arbeitnow)):
+                     ("arbeitnow", fetch_arbeitnow), ("gov_sweden", fetch_gov_sweden),
+                     ("gov_germany", fetch_gov_germany), ("gov_singapore", fetch_gov_singapore)):
         if not sources.get(name):
             continue
         if not force and _recently_fetched(name):
@@ -570,6 +893,19 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
             log(f"  [Warning] Jooble skipped: {str(e)[:100]}")
     elif sources.get("jooble"):
         log("  jooble     skipped (no API key set)")
+
+    usajobs_key = usajobs_key or os.environ.get("USAJOBS_API_KEY", "")
+    usajobs_email = usajobs_email or os.environ.get("USAJOBS_EMAIL", "")
+    if sources.get("usajobs") and "US" in _prefs["regions"]:
+        if usajobs_key and usajobs_email:
+            try:
+                found = fetch_usajobs(usajobs_key, usajobs_email)
+                all_jobs.extend(found)
+                log(f"  usajobs    {len(found)} matching")
+            except Exception as e:
+                log(f"  [Warning] USAJOBS skipped: {str(e)[:100]}")
+        else:
+            log("  usajobs    skipped (no API key / email set)")
 
     if not sources.get("company_boards"):
         boards = {}
@@ -606,7 +942,9 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
 
 # --- Where automation is allowed --------------------------------------------
 MANUAL_ONLY_DOMAINS = ("linkedin.com", "indeed.", "glassdoor.", "ziprecruiter.", "monster.", "seek.com",
-                       "jobstreet.", "naukri.")
+                       "jobstreet.", "naukri.",
+                       # government portals: applying needs your own government login (Login.gov, Singpass, ...)
+                       "usajobs.gov", "mycareersfuture.gov.sg", "arbeitsagentur.de", "arbetsformedlingen.se")
 
 
 def is_manual_only(url: str) -> bool:
