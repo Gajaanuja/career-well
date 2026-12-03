@@ -3,11 +3,12 @@
 A job-search helper that runs on your own computer. It:
 
 - **Finds jobs from all companies** on public job sites (Himalayas, Remotive, Jobicy, We Work Remotely,
-  Arbeitnow, plus Jooble and Adzuna with free keys), **government job services** (Sweden, Germany,
-  Singapore, USAJOBS) and company career pages. Search any country (all of Europe included) and remote jobs,
-  for any kind of job, and optionally **only jobs you can do in English**.
-- **Tailors your CV** and writes a **cover letter** for each job (best with a free Gemini AI key; a simpler
-  built-in method works without one).
+  Arbeitnow), **government job services** (Sweden, Germany, Singapore) and company career pages, all
+  without any sign-up. Optional free keys add more sites (see [API keys](#api-keys-all-optional)).
+  Search any of 200 countries and remote jobs, for any kind of job, and optionally **only jobs you can do
+  in English**.
+- **Tailors your CV** and writes a **cover letter** for each job (a simple built-in method works without
+  any key; an optional free Gemini AI key makes them much better).
 - **Helps you apply**: opens the application in Chrome, uploads your CV, fills in your details and answers
   screening questions from your saved answers. It stops at **Submit** so you can check first.
 - **Tracks your applications**, so you never see the same job twice.
@@ -28,7 +29,25 @@ You need **Python 3.11 or newer** ([download](https://www.python.org/downloads/)
    The first start takes a few minutes while it installs what it needs. After that it opens straight away
    in your web browser. Keep the black terminal window open while you use it; close it to stop.
 3. Fill in the **2-minute setup page**: your details, your CV (a Word **.docx** file), the job titles you
-   want and the countries to search. It then finds your first jobs.
+   want and the countries to search. It then finds your first jobs. The key boxes at the end are
+   optional: leave them empty if you don't have keys.
+
+## API keys (all optional)
+
+**You don't need any API key.** Without keys the app already searches the public job sites and
+government job services above, and uses a simpler built-in method for CVs and cover letters. Each free key
+just adds more:
+
+| Key | What it adds | Get it (free) |
+|---|---|---|
+| Gemini | Much better tailored CVs, cover letters and answers to open questions; the 🧰 CV tools | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
+| Jooble | Jobs from 60+ countries, including most countries outside the US and Europe | [jooble.org/api/about](https://jooble.org/api/about) |
+| Adzuna (App ID + App Key) | More jobs in the US, UK, much of Europe, Australia, NZ, Canada, India, Singapore, South Africa, Brazil, Mexico | [developer.adzuna.com](https://developer.adzuna.com/) |
+| USAJOBS (key + your email) | US federal government jobs (most need US citizenship) | [developer.usajobs.gov](https://developer.usajobs.gov/apirequest/) |
+
+Paste them in the app: Gemini in **⚙️ Settings → 🤖 Applying & AI**, the others in
+**⚙️ Settings → 🔌 Job sites & keys**. You can add, change or remove a key any time. A site whose key is
+missing is simply skipped (the search results say so). Keys are saved only on your computer.
 
 ## Using it
 
@@ -41,15 +60,15 @@ You need **Python 3.11 or newer** ([download](https://www.python.org/downloads/)
 | **⚙️ Settings** | Everything else: |
 | → 👤 Profile & CV | Your details and your CV (upload a new one any time). |
 | → 🎯 Job preferences | Job titles, experience level, countries (or whole groups like *English-friendly Europe*), remote, English-only. Save several sets, e.g. "Data jobs in Europe" and "Remote analyst jobs". |
-| → 🤖 Applying & AI | Auto-fill or normal browser, auto-submit (off by default), cover letters, your Gemini key. |
+| → 🤖 Applying & AI | Auto-fill or normal browser, auto-submit (off by default), cover letters, your Gemini key (optional). |
 | → 📝 Screening answers | Visa, salary, notice period... The agent never guesses these: leave one blank and it leaves that question for you. |
-| → 🔌 Job sites & keys | Turn job sites on/off and add free keys (Jooble adds 60+ countries). |
+| → 🔌 Job sites & keys | Turn job sites on/off and add optional free keys (Jooble adds 60+ countries). |
 
 ### Tips
 
 - **Few jobs found?** Use shorter job titles ("Analyst" finds more than "Junior Data Analyst"), pick
-  *Any level*, add countries, and add a free [Jooble key](https://jooble.org/api/about).
-- **Better CVs and cover letters:** add a free [Gemini key](https://aistudio.google.com/apikey) in
+  *Any level*, add countries, or add an optional free [Jooble key](https://jooble.org/api/about).
+- **Better CVs and cover letters:** add an optional free [Gemini key](https://aistudio.google.com/apikey) in
   ⚙️ Settings → 🤖 Applying & AI. Your CV works best with a **Summary** and a **Skills** section.
 - **Signing in:** if a job site asks you to sign in, do it in the Chrome window that opens; it's remembered.
 - **LinkedIn / Indeed / government portals** don't allow automated applying, so those open in your normal
