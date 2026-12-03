@@ -97,7 +97,7 @@ def load_profile() -> dict:
         with open(PROFILE_FILE) as f:
             data = json.load(f)
     except FileNotFoundError:
-        print("[Profile] profile.json not found: copy profile.example.json to profile.json and fill it in.")
+        print("[Profile] No profile yet: fill in your details on the setup page (or ⚙️ Settings → 👤 Profile & CV).")
         data = {}
     except ValueError as e:
         print(f"[Profile] profile.json is not valid JSON ({e}); using empty details.")
@@ -107,6 +107,70 @@ def load_profile() -> dict:
 
 
 PROFILE = load_profile()
+
+
+def profile_ready() -> bool:
+    """True once your name and email are filled in (in the dashboard or profile.json)."""
+    return bool(PROFILE["contact"].get("full_name") and PROFILE["contact"].get("email"))
+
+
+def save_profile(contact: dict | None = None, story: dict | None = None):
+    """Saves your details to profile.json (git-ignored) and updates the running app in place."""
+    try:
+        with open(PROFILE_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if contact is not None:
+        c = {**PROFILE["contact"], **contact}
+        parts = c.get("full_name", "").split()
+        if parts and not contact.get("first_name"):
+            c["first_name"], c["last_name"] = parts[0], " ".join(parts[1:])
+        c["cv_contact_line"] = " | ".join(x for x in (c.get("location"), c.get("phone"), c.get("email")) if x)
+        PROFILE["contact"].update(c)
+    if story is not None:
+        PROFILE["story"].update(story)
+    data.update({"contact": PROFILE["contact"], "story": PROFILE["story"]})
+    data.setdefault("cv", PROFILE["cv"])
+    data.setdefault("screening_defaults", PROFILE["screening_defaults"])
+    with open(PROFILE_FILE, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def set_env_key(name: str, value: str):
+    """Saves an API key to .env (git-ignored, stays on this computer) and uses it straight away."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        lines = []
+    lines = [l for l in lines if not l.strip().startswith(f"{name}=")]
+    if value:
+        lines.append(f"{name}={value}")
+        os.environ[name] = value
+    else:
+        os.environ.pop(name, None)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    global _client
+    _client = None  # a new key needs a new client
+
+
+def open_file(path: str, reveal: bool = False):
+    """Opens a file (or shows it in its folder) on macOS, Windows or Linux."""
+    path = os.path.abspath(path)
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", "-R", path] if reveal else ["open", path], check=False)
+        elif os.name == "nt":
+            if reveal:
+                subprocess.run(["explorer", "/select,", path], check=False)
+            else:
+                os.startfile(path)  # noqa: (Windows only)
+        else:
+            subprocess.run(["xdg-open", os.path.dirname(path) if reveal else path], check=False)
+    except OSError:
+        pass
 CANDIDATE_PROFILE = PROFILE["contact"]
 STORY = PROFILE["story"]
 screening.DEFAULT_PROFILE.update({k: v for k, v in PROFILE["screening_defaults"].items() if v != ""})
@@ -177,6 +241,19 @@ def ensure_base_cv_exists():
     print(f"Created {BASE_CV_PATH} from your CV profile.")
 
 APP_SETTINGS_FILE = "app_settings.json"
+
+def demo_job(prefs: dict | None = None) -> dict:
+    """A sample job for the CV preview, built from the first kind of job in your preferences."""
+    tracks = (prefs or {}).get("tracks") or []
+    if not tracks:
+        return DEMO_JOB
+    t = tracks[0]
+    words = ", ".join(t.get("keywords", [])[:6])
+    return {"title": t["name"], "company": "Demo Company",
+            "description": f"We are hiring a {t['name']} to join our growing team. You will work with colleagues "
+                           f"across the business. Experience with {words or t['name']} is a plus. "
+                           "Good communication and a willingness to learn are essential."}
+
 
 DEMO_JOB = {
     "title": "SOC Analyst",
@@ -364,13 +441,40 @@ def save_app_settings(settings: dict):
         json.dump(settings, f, indent=2)
 
 
+def save_uploaded_cv(data: bytes) -> list[str]:
+    """Makes an uploaded Word CV your base CV (the old one is kept as base_cv.backup.docx).
+    Returns tips about anything that will make tailoring weaker. Raises ValueError if it isn't a .docx."""
+    import io
+    import shutil
+    try:
+        doc = Document(io.BytesIO(data))
+    except Exception:
+        raise ValueError("That file isn't a Word .docx CV. Save it as .docx (Word, Pages or Google Docs: "
+                         "File → Download/Export → .docx) and try again.")
+    if os.path.exists(BASE_CV_PATH):
+        shutil.copyfile(BASE_CV_PATH, BASE_CV_BACKUP_PATH)
+    with open(BASE_CV_PATH, "wb") as f:
+        f.write(data)
+    tips = []
+    paras = doc.paragraphs
+    if not _find_summary_paragraphs(paras):
+        tips.append("No **Summary / Profile** section found: add one so it can be tailored to each job.")
+    if not _find_skills_paragraphs(paras):
+        tips.append("No **Skills** section found: add one (comma-separated skills) so the most relevant "
+                    "skills can be moved to the front for each job.")
+    return tips
+
+
 def read_cv_paragraphs(path: str) -> list[tuple[str, bool]]:
     """(text, is_heading) for each non-empty paragraph, for previewing a CV in the UI."""
     return [(p.text, _is_heading(p)) for p in Document(path).paragraphs if p.text.strip()]
 
 
 def send_macos_notification(title: str, subtitle: str, message: str):
-    """Triggers a native macOS banner notification via osascript."""
+    """Triggers a native macOS banner notification via osascript (other systems: printed only)."""
+    if sys.platform != "darwin":
+        print(f"{title}: {subtitle} — {message}")
+        return
     safe_title = title.replace('"', '\\"')
     safe_subtitle = subtitle.replace('"', '\\"')
     safe_message = message.replace('"', '\\"')
@@ -457,7 +561,8 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
         adzuna_id=settings.get("adzuna_app_id", ""),
         adzuna_key=settings.get("adzuna_app_key", ""),
         prefs={**settings.get("job_prefs", {}),
-               "home_country": settings.get("screening_profile", {}).get("country", "Sri Lanka")},
+               "home_country": settings.get("screening_profile", {}).get("country")
+               or PROFILE["screening_defaults"].get("country", "")},
         sources=settings.get("sources"),
         jooble_key=settings.get("jooble_api_key", ""),
         usajobs_key=settings.get("usajobs_api_key", ""),
@@ -555,19 +660,17 @@ def _offline_tailor(job_title: str, company: str, job_description: str, cv_skill
     matched_cv = [sk for sk in ranked if _skill_relevance(sk, text) > 0]
     skills = matched_cv + extra + [sk for sk in ranked if sk not in matched_cv]
 
+    # Optional extra focus lines from profile.json "story" (mobile/security), used only for matching jobs.
     is_mobile = any(k in text for k in ["mobile", "android", "ios", "appsec", "application security"])
-    focus = (
-        "mobile application security" + (f", drawing on {STORY['mobile_focus']}" if STORY["mobile_focus"] else "")
-        if is_mobile else
-        "security operations, incident response and threat analysis"
-        + (f", backed by {STORY['security_focus']}" if STORY["security_focus"] else "")
-    )
-    top = ", ".join((matched_cv + extra)[:4]) or "secure software engineering"
+    is_security = any(k in text for k in ["security", "soc ", "cyber", "threat", "incident response"])
+    focus = (f", drawing on {STORY['mobile_focus']}" if is_mobile and STORY.get("mobile_focus") else
+             f", backed by {STORY['security_focus']}" if is_security and STORY.get("security_focus") else "")
+    top = ", ".join((matched_cv + extra)[:4])
     summary = " ".join(x for x in (
         STORY["summary_intro"],
-        f"Seeking the {job_title} role at {company}, with a focus on {focus}.",
-        f"Security project work includes {STORY['projects_line']}." if STORY["projects_line"] else "",
-        f"Brings relevant strengths in {top}.",
+        f"Seeking the {job_title} role at {company}{focus}.",
+        f"Project work includes {STORY['projects_line']}." if STORY["projects_line"] else "",
+        f"Brings relevant strengths in {top}." if top else "",
     ) if x)
     return {"tailored_summary": summary, "highlighted_skills": ", ".join(skills)}
 
@@ -1321,7 +1424,7 @@ def open_in_default_browser(job_url: str, cv_path: str | None = None):
     import webbrowser
     webbrowser.open(job_url)
     if cv_path and os.path.exists(cv_path):
-        subprocess.run(["open", "-R", cv_path], check=False)
+        open_file(cv_path, reveal=True)
 
 
 def _safe_fill(context, cv_path: str) -> tuple[bool, int]:

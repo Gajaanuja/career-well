@@ -51,7 +51,7 @@ DEFAULT_PREFS = {
     "english_only": False,  # skip jobs written in another language or that require a language other than English
     "max_age_days": int(os.environ.get("JOB_MAX_AGE_DAYS", "21")),
     "adzuna_queries": ["security analyst", "SOC analyst", "mobile application security"],  # search phrases
-    "home_country": "Sri Lanka",   # remote jobs are kept only if open to people here (or in your chosen regions)
+    "home_country": "",   # your country (from your profile): remote jobs open to people there are kept
 }
 
 # Sources that cover ALL employers. Key-less ones are on by default.
@@ -77,13 +77,43 @@ MIN_HOURS_BETWEEN_FETCHES = 3  # be polite to the free APIs
 CACHE_FILE = ".source_cache.json"
 WORLDWIDE = re.compile(r"worldwide|anywhere|global|international|all countries|no restriction", re.I)
 HOME_AREAS = {"sri lanka": ["sri lanka", "asia", "apac", "asia-pacific", "asia pacific", "south asia", "emea and apac"]}
+_AREA_WORDS = {  # remote jobs open to these areas are open to people living in a country there
+    "europe": ["europe", "emea", "eu", "eea"], "asia": ["asia", "apac", "asia-pacific", "asia pacific"],
+    "americas": ["americas"], "africa": ["africa", "emea"],
+    "middle east": ["middle east", "mena", "emea"], "oceania": ["apac", "asia-pacific", "oceania", "anz"],
+}
+_COUNTRY_AREA = {
+    "asia": ["india", "pakistan", "bangladesh", "nepal", "sri lanka", "maldives", "singapore", "malaysia",
+             "indonesia", "thailand", "vietnam", "philippines", "china", "japan", "korea", "hong kong", "taiwan"],
+    "americas": ["united states", "usa", "canada", "mexico", "brazil", "argentina", "chile", "colombia", "peru"],
+    "africa": ["nigeria", "kenya", "ghana", "south africa", "egypt", "morocco", "ethiopia", "uganda", "tanzania"],
+    "middle east": ["uae", "united arab emirates", "saudi arabia", "qatar", "israel", "jordan", "oman", "bahrain",
+                    "kuwait"],
+    "oceania": ["australia", "new zealand"],
+}
+
+
+def home_areas(home: str) -> list[str]:
+    """Words that mean 'open to people in your country': the country itself plus its continent/area."""
+    home = (home or "").strip().lower()
+    if not home:
+        return []
+    if home in HOME_AREAS:
+        return HOME_AREAS[home]
+    words = [home]
+    if any(home in r.lower() for r in EUROPE):
+        words += _AREA_WORDS["europe"]
+    for area, countries in _COUNTRY_AREA.items():
+        if any(re.search(_word_rx(c), home) for c in countries):
+            words += _AREA_WORDS[area]
+    return words
 
 # Region -> Adzuna country code (regions without Adzuna coverage are still matched on company boards).
 ADZUNA_CODES = {"US": "us", "Europe (UK)": "gb", "Europe (Germany)": "de", "Europe (Netherlands)": "nl",
                 "Australia": "au", "New Zealand": "nz", "Singapore": "sg", "Canada": "ca", "India": "in",
                 "Europe (France)": "fr", "Europe (Spain)": "es", "Europe (Poland)": "pl",
                 "Europe (Switzerland)": "ch", "Europe (Austria)": "at", "Europe (Belgium)": "be",
-                "Europe (Italy)": "it", "South Africa": "za"}
+                "Europe (Italy)": "it", "South Africa": "za", "Brazil": "br", "Mexico": "mx"}
 
 _prefs: dict = {}  # active preferences, set by set_preferences()
 
@@ -141,6 +171,26 @@ def merge_preference_sets(sets: list[dict]) -> dict:
 
 BEST_FIT_SET = "Best-fit titles"
 
+# Experience level -> title words to skip (the setup page and job preferences offer these).
+EXPERIENCE_LEVELS = {
+    "Entry level / graduate": ["senior", "sr", "staff", "principal", "lead", "manager", "director", "head", "vp",
+                               "vice president", "chief", "architect"],
+    "Mid level": ["intern", "internship", "graduate", "trainee", "principal", "director", "head", "vp",
+                  "vice president", "chief"],
+    "Senior": ["intern", "internship", "graduate", "junior", "jr", "trainee", "entry level"],
+    "Any level": [],
+}
+
+
+def simple_preference_set(titles: list[str], level: str, regions: list[str], include_remote: bool = True,
+                          english_only: bool = False, max_age_days: int = 21) -> dict:
+    """A preference set from plain job titles (e.g. 'Nurse', 'Data Analyst'): any title containing them
+    matches, so it works for every field, not only tech jobs."""
+    titles = [t.strip() for t in titles if t and t.strip()]
+    return {"tracks": titles_to_tracks(titles), "role_words": [], "exclude": list(EXPERIENCE_LEVELS.get(level, [])),
+            "regions": list(regions), "include_remote": include_remote, "english_only": english_only,
+            "max_age_days": int(max_age_days), "adzuna_queries": titles}
+
 
 def titles_to_tracks(titles: list[str]) -> list[dict]:
     """Turns job titles (e.g. from the CV analysis) into job-type tracks whose keywords match real job-board
@@ -181,10 +231,12 @@ US_STATES = ("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI 
 REGION_KEYWORDS = [
     ("Sri Lanka", ["sri lanka", "colombo"]),
     ("Singapore", ["singapore"]),
-    ("Australia", ["australia", "sydney", "melbourne", "brisbane", "perth", "canberra", "adelaide"]),
+    ("Australia", ["australia", "sydney", "melbourne", "brisbane", "perth", "canberra", "adelaide",
+                   "new south wales", "nsw", "queensland", "western australia"]),
     ("New Zealand", ["new zealand", "auckland", "wellington", "christchurch"]),
     ("Europe (UK)", ["united kingdom", "london", "england", "manchester", "edinburgh", "cambridge, uk",
-                     "belfast", "scotland", "(uk)", ", uk", "uk-", "uk "]),
+                     "belfast", "scotland", "northern ireland", "wales", "cardiff", "glasgow", "bristol", "leeds",
+                     "birmingham, uk", "(uk)", ", uk", "uk-", "uk "]),
     ("Europe (Germany)", ["germany", "berlin", "munich", "münchen", "hamburg", "frankfurt", "deutschland", "cologne"]),
     ("Europe (Netherlands)", ["netherlands", "amsterdam", "rotterdam", "utrecht", "eindhoven", "the hague"]),
     ("Europe (Ireland)", ["ireland", "dublin", "cork"]),
@@ -230,9 +282,169 @@ REGION_KEYWORDS = [
     ("Malaysia", ["malaysia", "kuala lumpur", "penang"]),
     ("Philippines", ["philippines", "manila", "makati", "cebu"]),
     ("South Africa", ["south africa", "cape town", "johannesburg"]),
-    ("US", ["united states", "usa", "u.s.", "us-remote", "remote - us", "remote, us", "remote (us", "(us)", ", us"]),
+    # --- Rest of Europe ---
+    ("Europe (Albania)", ["albania", "tirana"]),
+    ("Europe (Andorra)", ["andorra"]),
+    ("Europe (Belarus)", ["belarus", "minsk"]),
+    ("Europe (Bosnia and Herzegovina)", ["bosnia", "herzegovina", "sarajevo", "banja luka"]),
+    ("Europe (Kosovo)", ["kosovo", "pristina", "prishtina"]),
+    ("Europe (Liechtenstein)", ["liechtenstein", "vaduz"]),
+    ("Europe (Moldova)", ["moldova", "chisinau", "chișinău"]),
+    ("Europe (Monaco)", ["monaco"]),
+    ("Europe (Montenegro)", ["montenegro", "podgorica"]),
+    ("Europe (North Macedonia)", ["north macedonia", "macedonia", "skopje"]),
+    ("Europe (San Marino)", ["san marino"]),
+    ("Europe (Vatican City)", ["vatican"]),
+    ("Russia", ["russia", "russian federation", "moscow"]),
+    # --- Caucasus & Central Asia ---
+    ("Armenia", ["armenia", "yerevan"]),
+    ("Azerbaijan", ["azerbaijan", "baku"]),
+    ("Georgia (country)", ["tbilisi", "batumi", "republic of georgia", "georgia (country)", "sakartvelo"]),
+    ("Kazakhstan", ["kazakhstan", "almaty", "astana"]),
+    ("Kyrgyzstan", ["kyrgyzstan", "bishkek"]),
+    ("Tajikistan", ["tajikistan", "dushanbe"]),
+    ("Turkmenistan", ["turkmenistan", "ashgabat"]),
+    ("Uzbekistan", ["uzbekistan", "tashkent", "samarkand"]),
+    ("Mongolia", ["mongolia", "ulaanbaatar"]),
+    # --- Middle East ---
+    ("Bahrain", ["bahrain", "manama"]),
+    ("Iran", ["iran", "tehran"]),
+    ("Iraq", ["iraq", "baghdad", "erbil"]),
+    ("Jordan", ["jordan", "amman"]),
+    ("Kuwait", ["kuwait"]),
+    ("Lebanon", ["lebanon", "beirut"]),
+    ("Oman", ["oman", "muscat"]),
+    ("Palestine", ["palestine", "palestinian territories", "ramallah", "gaza", "west bank"]),
+    ("Syria", ["syria", "damascus", "aleppo"]),
+    ("Yemen", ["yemen", "sanaa", "aden"]),
+    # --- South Asia ---
+    ("Afghanistan", ["afghanistan", "kabul"]),
+    ("Bangladesh", ["bangladesh", "dhaka", "chittagong", "chattogram"]),
+    ("Bhutan", ["bhutan", "thimphu"]),
+    ("Maldives", ["maldives"]),
+    ("Nepal", ["nepal", "kathmandu", "lalitpur", "pokhara"]),
+    ("Pakistan", ["pakistan", "karachi", "lahore", "islamabad", "rawalpindi", "faisalabad"]),
+    # --- East & Southeast Asia ---
+    ("China", ["china", "beijing", "shanghai", "shenzhen", "guangzhou", "hangzhou", "chengdu", "prc"]),
+    ("Taiwan", ["taiwan", "taipei", "hsinchu"]),
+    ("Macau", ["macau", "macao"]),
+    ("North Korea", ["north korea", "pyongyang"]),
+    ("South Korea", ["south korea", "republic of korea", "korea", "seoul", "busan"]),
+    ("Brunei", ["brunei", "bandar seri begawan"]),
+    ("Cambodia", ["cambodia", "phnom penh"]),
+    ("Indonesia", ["indonesia", "jakarta", "bali", "surabaya", "bandung"]),
+    ("Laos", ["laos", "lao pdr", "vientiane"]),
+    ("Myanmar", ["myanmar", "burma", "yangon"]),
+    ("Thailand", ["thailand", "bangkok", "chiang mai"]),
+    ("Timor-Leste", ["timor-leste", "east timor", "dili"]),
+    ("Vietnam", ["vietnam", "viet nam", "hanoi", "ho chi minh", "saigon", "da nang"]),
+    # --- Pacific ---
+    ("Fiji", ["fiji", "suva"]),
+    ("Kiribati", ["kiribati"]),
+    ("Marshall Islands", ["marshall islands"]),
+    ("Micronesia", ["micronesia"]),
+    ("Nauru", ["nauru"]),
+    ("Palau", ["palau"]),
+    ("Papua New Guinea", ["papua new guinea", "port moresby"]),
+    ("Samoa", ["samoa", "apia"]),
+    ("Solomon Islands", ["solomon islands", "honiara"]),
+    ("Tonga", ["tonga"]),
+    ("Tuvalu", ["tuvalu"]),
+    ("Vanuatu", ["vanuatu", "port vila"]),
+    # --- Africa ---
+    ("Algeria", ["algeria", "algiers"]),
+    ("Angola", ["angola", "luanda"]),
+    ("Benin", ["benin", "cotonou", "porto-novo"]),
+    ("Botswana", ["botswana", "gaborone"]),
+    ("Burkina Faso", ["burkina faso", "ouagadougou"]),
+    ("Burundi", ["burundi", "bujumbura", "gitega"]),
+    ("Cabo Verde", ["cabo verde", "cape verde"]),
+    ("Cameroon", ["cameroon", "douala", "yaounde", "yaoundé"]),
+    ("Central African Republic", ["central african republic", "bangui"]),
+    ("Chad", ["chad", "n'djamena"]),
+    ("Comoros", ["comoros"]),
+    ("DR Congo", ["democratic republic of the congo", "dr congo", "drc", "kinshasa", "lubumbashi"]),
+    ("Republic of the Congo", ["republic of the congo", "congo-brazzaville", "congo", "brazzaville"]),
+    ("Côte d'Ivoire", ["côte d'ivoire", "cote d'ivoire", "ivory coast", "abidjan"]),
+    ("Djibouti", ["djibouti"]),
+    ("Egypt", ["egypt", "cairo", "alexandria, egypt", "giza"]),
+    ("Equatorial Guinea", ["equatorial guinea", "malabo"]),
+    ("Eritrea", ["eritrea", "asmara"]),
+    ("Eswatini", ["eswatini", "swaziland", "mbabane"]),
+    ("Ethiopia", ["ethiopia", "addis ababa"]),
+    ("Gabon", ["gabon", "libreville"]),
+    ("Gambia", ["gambia", "banjul"]),
+    ("Ghana", ["ghana", "accra", "kumasi"]),
+    ("Guinea-Bissau", ["guinea-bissau", "bissau"]),
+    ("Guinea", ["guinea", "conakry"]),
+    ("Kenya", ["kenya", "nairobi", "mombasa"]),
+    ("Lesotho", ["lesotho", "maseru"]),
+    ("Liberia", ["liberia", "monrovia"]),
+    ("Libya", ["libya", "tripoli", "benghazi"]),
+    ("Madagascar", ["madagascar", "antananarivo"]),
+    ("Malawi", ["malawi", "lilongwe", "blantyre"]),
+    ("Mali", ["mali", "bamako"]),
+    ("Mauritania", ["mauritania", "nouakchott"]),
+    ("Mauritius", ["mauritius", "port louis", "ebene"]),
+    ("Morocco", ["morocco", "casablanca", "rabat", "marrakech", "tangier"]),
+    ("Mozambique", ["mozambique", "maputo"]),
+    ("Namibia", ["namibia", "windhoek"]),
+    ("Niger", ["niger", "niamey"]),
+    ("Nigeria", ["nigeria", "lagos", "abuja", "port harcourt", "ibadan"]),
+    ("Rwanda", ["rwanda", "kigali"]),
+    ("São Tomé and Príncipe", ["são tomé", "sao tome"]),
+    ("Senegal", ["senegal", "dakar"]),
+    ("Seychelles", ["seychelles"]),
+    ("Sierra Leone", ["sierra leone", "freetown"]),
+    ("Somalia", ["somalia", "mogadishu", "hargeisa", "somaliland"]),
+    ("South Sudan", ["south sudan", "juba"]),
+    ("Sudan", ["sudan", "khartoum"]),
+    ("Tanzania", ["tanzania", "dar es salaam", "dodoma", "zanzibar", "arusha"]),
+    ("Togo", ["togo", "lomé", "lome"]),
+    ("Tunisia", ["tunisia", "tunis"]),
+    ("Uganda", ["uganda", "kampala"]),
+    ("Zambia", ["zambia", "lusaka"]),
+    ("Zimbabwe", ["zimbabwe", "harare", "bulawayo"]),
+    # --- Latin America & Caribbean ---
+    ("Mexico", ["mexico", "méxico", "mexico city", "cdmx", "guadalajara", "monterrey", "querétaro", "queretaro"]),
+    ("Brazil", ["brazil", "brasil", "são paulo", "sao paulo", "rio de janeiro", "belo horizonte", "brasília",
+                "brasilia", "curitiba", "porto alegre", "recife", "florianópolis", "florianopolis"]),
+    ("Argentina", ["argentina", "buenos aires", "córdoba, argentina", "rosario", "mendoza"]),
+    ("Chile", ["chile", "santiago de chile", "valparaíso", "valparaiso"]),
+    ("Colombia", ["colombia", "bogotá", "bogota", "medellín", "medellin", "cali, colombia", "barranquilla"]),
+    ("Peru", ["peru", "perú", "lima, peru", "arequipa"]),
+    ("Ecuador", ["ecuador", "quito", "guayaquil"]),
+    ("Bolivia", ["bolivia", "la paz, bolivia", "santa cruz de la sierra", "cochabamba"]),
+    ("Paraguay", ["paraguay", "asunción", "asuncion"]),
+    ("Uruguay", ["uruguay", "montevideo"]),
+    ("Venezuela", ["venezuela", "caracas"]),
+    ("Guyana", ["guyana"]),
+    ("Suriname", ["suriname", "paramaribo"]),
+    ("Belize", ["belize", "belmopan"]),
+    ("Costa Rica", ["costa rica"]),
+    ("El Salvador", ["el salvador", "san salvador"]),
+    ("Guatemala", ["guatemala"]),
+    ("Honduras", ["honduras", "tegucigalpa", "san pedro sula"]),
+    ("Nicaragua", ["nicaragua", "managua"]),
+    ("Panama", ["panama", "panamá"]),
+    ("Cuba", ["cuba", "havana"]),
+    ("Dominican Republic", ["dominican republic", "república dominicana", "santo domingo"]),
+    ("Haiti", ["haiti", "port-au-prince"]),
+    ("Jamaica", ["jamaica"]),
+    ("Puerto Rico", ["puerto rico", "san juan, pr"]),
+    ("Trinidad and Tobago", ["trinidad", "tobago", "port of spain"]),
+    ("Bahamas", ["bahamas", "nassau"]),
+    ("Barbados", ["barbados", "bridgetown"]),
+    ("Antigua and Barbuda", ["antigua", "barbuda"]),
+    ("Dominica", ["dominica", "roseau"]),
+    ("Grenada", ["grenada"]),
+    ("Saint Kitts and Nevis", ["saint kitts", "st kitts", "nevis"]),
+    ("Saint Lucia", ["saint lucia", "st lucia"]),
+    ("Saint Vincent and the Grenadines", ["saint vincent", "st vincent", "grenadines"]),
+    ("US", ["united states", "usa", "u.s.", "us-remote", "remote - us", "remote, us", "remote (us", "(us)", ", us",
+            "new mexico", "new jersey"]),
 ]
-ALL_REGIONS = [r for r, _ in REGION_KEYWORDS]
+ALL_REGIONS = list(dict.fromkeys(r for r, _ in REGION_KEYWORDS))
 EUROPE = [r for r in ALL_REGIONS if r.startswith("Europe (")]
 
 # Quick picks in the dashboard: each adds a whole group of countries at once.
@@ -247,8 +459,18 @@ COUNTRY_GROUPS = {
     "English-speaking countries": ["US", "Europe (UK)", "Europe (Ireland)", "Canada", "Australia", "New Zealand",
                                    "Singapore", "Europe (Malta)", "South Africa", "Philippines", "India"],
     "Asia-Pacific": ["Sri Lanka", "Singapore", "Australia", "New Zealand", "India", "Japan", "Hong Kong",
-                     "Malaysia", "Philippines"],
-    "Middle East": ["UAE", "Qatar", "Saudi Arabia", "Israel", "Turkey"],
+                     "Malaysia", "Philippines", "Indonesia", "Thailand", "Vietnam", "South Korea", "Taiwan"],
+    "Middle East": ["UAE", "Qatar", "Saudi Arabia", "Israel", "Turkey", "Bahrain", "Kuwait", "Oman", "Jordan",
+                    "Lebanon", "Iraq", "Iran", "Palestine", "Syria", "Yemen", "Egypt"],
+    "Africa": ["South Africa", "Nigeria", "Kenya", "Egypt", "Ghana", "Morocco", "Rwanda", "Ethiopia", "Uganda",
+               "Tanzania", "Tunisia", "Senegal", "Côte d'Ivoire", "Mauritius", "Zambia", "Zimbabwe", "Botswana",
+               "Namibia", "Cameroon", "Algeria"],
+    "Latin America & Caribbean": ["Mexico", "Brazil", "Argentina", "Chile", "Colombia", "Peru", "Ecuador",
+                                  "Uruguay", "Costa Rica", "Panama", "Dominican Republic", "Guatemala", "Jamaica",
+                                  "Puerto Rico", "Trinidad and Tobago", "Bolivia", "Paraguay"],
+    "South & Southeast Asia": ["India", "Sri Lanka", "Pakistan", "Bangladesh", "Nepal", "Singapore", "Malaysia",
+                               "Indonesia", "Thailand", "Vietnam", "Philippines", "Cambodia"],
+    "East Asia": ["Japan", "South Korea", "China", "Taiwan", "Hong Kong", "Macau", "Mongolia"],
 }
 
 
@@ -271,6 +493,8 @@ def place_name(region: str) -> str:
 
 def region_for(location: str) -> str | None:
     loc = f" {location.lower()} "
+    if re.search(r"new mexico|new jersey|georgia,? (?:usa|us|united states)|\b(?:atlanta|savannah), ga\b", loc):
+        return "US"
     for region, rx in REGION_RX:
         if rx.search(loc):
             return region
@@ -313,8 +537,8 @@ def remote_region(restrictions: list[str] | str | None) -> str | None:
     items = [i.strip() for i in items if i and i.strip()]
     if not items or any(WORLDWIDE.search(i) for i in items):
         return "Remote"
-    home = _prefs.get("home_country", "").lower()
-    if home and any(any(a in i.lower() for a in HOME_AREAS.get(home, [home])) for i in items):
+    areas = home_areas(_prefs.get("home_country", ""))
+    if areas and any(any(re.search(_word_rx(a), i.lower()) for a in areas) for i in items):
         return "Remote"
     for i in items:
         r = region_for(i) or ("US" if i.strip().lower() in ("usa", "us", "united states", "americas") else None)

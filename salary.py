@@ -19,7 +19,11 @@ COUNTRY_CURRENCY = [
     (r"poland|warsaw|krakow", "PLN"), (r"czech|prague", "CZK"), (r"romania|bucharest", "RON"),
     (r"hungary|budapest", "HUF"), (r"bulgaria|sofia", "BGN"), (r"iceland|reykjav", "ISK"),
     (r"serbia|belgrade", "RSD"), (r"ukraine|kyiv|kiev|lviv", "UAH"), (r"turkey|türkiye|istanbul|ankara", "TRY"),
-    (r"qatar|doha", "QAR"),
+    (r"qatar|doha", "QAR"), (r"nigeria|lagos|abuja", "NGN"), (r"kenya|nairobi", "KES"), (r"ghana|accra", "GHS"),
+    (r"egypt|cairo", "EGP"), (r"morocco|casablanca|rabat", "MAD"), (r"thailand|bangkok", "THB"),
+    (r"south korea|seoul", "KRW"), (r"china|beijing|shanghai|shenzhen", "CNY"), (r"taiwan|taipei", "TWD"),
+    (r"argentina|buenos aires", "ARS"), (r"chile\b|santiago de chile", "CLP"), (r"colombia|bogot|medell", "COP"),
+    (r"\bperu\b|lima, peru", "PEN"), (r"nepal|kathmandu", "NPR"), (r"kazakhstan|almaty|astana", "KZT"),
     (r"canada|toronto|vancouver|montreal|ottawa|calgary", "CAD"),
     (r"australia|sydney|melbourne|brisbane|perth", "AUD"), (r"new zealand|auckland|wellington", "NZD"),
     (r"singapore", "SGD"), (r"india|bangalore|bengaluru|mumbai|delhi|hyderabad|pune|chennai", "INR"),
@@ -34,7 +38,8 @@ SYMBOLS = [("£", "GBP"), ("€", "EUR"), ("₹", "INR"), ("¥", "JPY"), ("₱",
            ("a$", "AUD"), ("au$", "AUD"), ("c$", "CAD"), ("ca$", "CAD"), ("s$", "SGD"), ("nz$", "NZD"),
            ("rs.", "LKR")]
 CODES = {"USD", "GBP", "EUR", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "RON", "HUF", "CAD", "AUD", "NZD", "SGD",
-         "INR", "LKR", "JPY", "AED", "SAR", "ILS", "MYR", "HKD", "ZAR", "BRL", "MXN", "PHP", "IDR", "VND", "PKR", "BDT", "BGN", "ISK", "RSD", "UAH", "TRY", "QAR"}
+         "INR", "LKR", "JPY", "AED", "SAR", "ILS", "MYR", "HKD", "ZAR", "BRL", "MXN", "PHP", "IDR", "VND", "PKR", "BDT", "BGN", "ISK", "RSD", "UAH", "TRY", "QAR",
+         "NGN", "KES", "GHS", "EGP", "MAD", "THB", "KRW", "CNY", "TWD", "ARS", "CLP", "COP", "PEN", "NPR", "KZT"}
 
 
 def _rates() -> dict:
