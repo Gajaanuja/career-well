@@ -25,4 +25,5 @@ if [ ! -f venv/.installed ] || [ requirements.txt -nt venv/.installed ]; then
 fi
 
 echo "Starting CareerWell — it opens in your web browser. Keep this window open while you use it (close it to stop)."
+venv/bin/python branding.py
 exec venv/bin/python -m streamlit run app.py --server.headless false --browser.gatherUsageStats false

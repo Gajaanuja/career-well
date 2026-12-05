@@ -35,6 +35,8 @@ import memory  # noqa: E402
 
 APP_NAME = "CareerWell"
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+import branding  # noqa: E402
+branding.install_favicon()  # so Safari shows the CareerWell icon too
 st.set_page_config(page_title=APP_NAME, page_icon=os.path.join(ASSETS, "icon.png"), layout="wide")
 
 

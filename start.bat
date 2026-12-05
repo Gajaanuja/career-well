@@ -20,6 +20,7 @@ echo done> venv\.installed
 
 :run
 echo Starting CareerWell - it opens in your web browser. Keep this window open while you use it (close it to stop).
+venv\Scripts\python branding.py
 venv\Scripts\python -m streamlit run app.py --server.headless false --browser.gatherUsageStats false
 goto :eof
 
