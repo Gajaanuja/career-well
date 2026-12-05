@@ -52,6 +52,9 @@ changers, people moving abroad, and anyone looking for **remote jobs**, **jobs i
   *"fluent German required"*).
 - **Any kind of job**: type the job titles you want (*Data Analyst*, *Nurse*, *Accountant*, *iOS Developer*...)
   and pick your experience level.
+- **Hides jobs you can't get from abroad**: ads that say you must already live in the country, be a citizen or
+  permanent resident, already have the right to work there, hold a security clearance, or that won't sponsor a
+  visa. The reason is quoted on the job, and you can show these jobs again with one click.
 - **Filters** by country, job type, job site, and **open sites vs sites that need a free key**.
 - **Never shows the same job twice**, even when it's posted on several sites.
 

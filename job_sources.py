@@ -627,6 +627,100 @@ def _make_job(title, company, location, job_url, description, source, apply_url=
     }
 
 
+# --- Jobs only for people who already live / may work in the country ----------
+# Applying to these from abroad is a waste: they need you to live there already, to be a citizen or permanent
+# resident, to already have the right to work there, or they won't sponsor a visa.
+_LIVE = r"(?:reside|residing|live|living|located|based|resident)"
+_RESIDENCE_RX = re.compile(
+    rf"(?:must|should|need to|required to|have to|are required to)\s+(?:already\s+|currently\s+)?(?:be\s+)?"
+    rf"(?:already\s+|currently\s+|physically\s+|permanently\s+|legally\s+)?{_LIVE}\s+(?:with)?in\s+(?:the\s+)?[A-Z][\w.]+"
+    rf"|(?:only|exclusively)\s+(?:open|available|considering|consider|accept\w*)\s+(?:to\s+)?"
+    rf"(?:candidates|applicants|applications from|people|residents|citizens)\s+(?:who\s+(?:are|live)\s+)?"
+    rf"(?:currently\s+)?(?:{_LIVE}\s+)?(?:in|of|from|within)\s+(?:the\s+)?[A-Z]"
+    rf"|(?:candidates|applicants)\s+(?:must\s+be|who\s+are)\s+(?:currently\s+)?{_LIVE}\s+in\s+(?:the\s+)?[A-Z]"
+    rf"|(?:limited|restricted|open\s+only)\s+to\s+(?:candidates|applicants|people|those|individuals)\s+"
+    rf"(?:who\s+(?:are|live)\s+)?(?:currently\s+)?{_LIVE}\s+(?:with)?in\s"
+    rf"|current(?:ly)?\s+(?:residence|residing|resident|living)\s+in\s"
+    rf"|(?:already|currently)\s+(?:living|residing|based|located)\s+in\s+(?:the\s+)?\w+(?!\s+or\s+(?:be\s+)?(?:willing|happy|open))"
+    rf"|local\s+(?:candidates|applicants|residents|talent)\s+only|locals\s+only"
+    rf"|(?:no|not\s+(?:open|available)\s+(?:to|for))\s+(?:international|overseas|offshore)\s+(?:candidates|applicants|applications)"
+    rf"|(?:we\s+)?(?:cannot|can't|can\s+not|are\s+unable\s+to|do\s+not|don't|will\s+not|won't)\s+(?:consider|accept)\s+"
+    rf"(?:candidates|applicants|applications)\s+(?:from\s+)?(?:outside|abroad|overseas|based\s+outside|living\s+outside)",
+    re.I)
+_CITIZEN_RX = re.compile(
+    r"(?:\b(?:us|u\.s\.|uk|australian|canadian|singapore(?:an)?|new\s+zealand|irish|eu|german|dutch|swedish)\s+)?"
+    r"(?:citizens?(?:hip)?|nationals?)\s+(?:only|is\s+required|required|is\s+mandatory)"
+    r"|(?:must|should|need\s+to|required\s+to)\s+(?:be\s+|hold\s+|have\s+)(?:a\s+|an\s+)?(?:\w+\s+){0,2}"
+    r"(?:citizen|citizenship|permanent\s+resident|green\s+card|pr\s+holder)"
+    r"|(?:citizens?|citizenship)\s+(?:or|and|/)\s+(?:permanent\s+residents?|green\s+card|pr\b)"
+    r"|(?:singapore(?:an)?s?|citizens?)\s*(?:/|or)\s*(?:spr|pr)s?\s*(?:only|are\s+welcome|preferred)?"
+    r"|(?:active|current|existing|valid)\s+(?:secret|top\s+secret|ts/sci|ts|sc|dv|nv1|nv2|baseline|public\s+trust|"
+    r"security|government)\s+(?:security\s+)?clearance"
+    r"|eligible\s+(?:to\s+(?:obtain|hold)|for)\s+(?:and\s+maintain\s+)?(?:an?\s+|the\s+)?(?:\w+\s+){0,2}(?:security\s+)?clearance"
+    r"|(?:eu|eea)\s+citizenship\s+(?:or|and)"
+    r"|(?:must|able\s+to|ability\s+to)\s+(?:be\s+able\s+to\s+)?(?:obtain|hold|maintain|be\s+eligible\s+for)\s+(?:an?\s+)?"
+    r"(?:\w+\s+){0,2}(?:security\s+)?clearance",
+    re.I)
+_WORK_RIGHT_RX = re.compile(
+    r"(?:must|should|need\s+to|required\s+to|candidates\s+(?:must|should))\s+(?:already\s+)?(?:have|hold|possess|be)\s+"
+    r"(?:a\s+|an\s+|the\s+)?(?:full\s+|existing\s+|valid\s+|current\s+|unrestricted\s+|permanent\s+|legal\s+)*"
+    r"(?:right\s+to\s+work|work(?:ing)?\s+rights?|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|"
+    r"eligible\s+to\s+work|legally\s+(?:authori[sz]ed|eligible|able)\s+to\s+work)"
+    r"|(?:proof\s+of\s+|existing\s+|valid\s+|full\s+|unrestricted\s+)(?:right\s+to\s+work|work(?:ing)?\s+rights)\s+"
+    r"(?:in|for)\s+(?:the\s+)?[A-Z]"
+    r"|(?:currently\s+|legally\s+)*authori[sz]ed\s+to\s+work\s+(?:in|for)\s+(?:the\s+)?(?:u\.?s\.?|united|uk|eu|[a-z]+)"
+    r"(?:[^.]{0,40}?(?:now\s+and\s+in\s+the\s+future|without\s+(?:visa\s+)?sponsorship|on\s+a\s+full[- ]time\s+basis))?"
+    r"|(?:valid|current|existing)\s+(?:work|residence)\s+permit\s+(?:for|in)\s"
+    r"|citizenship\s+or\s+(?:a\s+)?(?:valid\s+)?(?:work|residence)\s+permit"
+    r"|(?:without|not\s+requir\w*|no\s+need\s+for)\s+(?:current\s+or\s+future\s+)?(?:visa\s+|employer\s+|immigration\s+)?"
+    r"sponsorship(?!\s+for\s+an?\s+export)"
+    r"|(?:no|not|cannot|can't|unable\s+to|do\s+not|does\s+not|don't|doesn't|will\s+not|won't|are\s+not\s+able\s+to)\s+"
+    r"(?:\w+\s+){0,3}(?:offer|provide|sponsor|support|able\s+to\s+sponsor)\s+(?:\w+\s+){0,2}(?:visas?|sponsorships?|work\s+permits?)"
+    r"|(?:visa\s+)?sponsorship\s+(?:is\s+)?(?:not\s+(?:available|offered|provided|possible)|unavailable)"
+    r"|(?:arbeitserlaubnis|aufenthaltstitel)\s+(?:f[üu]r\s+deutschland\s+)?(?:ist\s+)?(?:erforderlich|vorausgesetzt|notwendig)"
+    r"|g[üu]ltige\s+arbeitserlaubnis",
+    re.I)
+# Phrases that mean people from abroad ARE welcome: then visa/residence phrases nearby don't count.
+_WELCOME_RX = re.compile(
+    r"(?:we|will|can|happy\s+to|able\s+to|do)\s+(?:\w+\s+){0,2}(?:offer|provide|sponsor|support)\s+(?:\w+\s+){0,2}"
+    r"(?:visa|sponsorship|relocation|work\s+permit)"
+    r"|(?:visa\s+)?sponsorship\s+(?:is\s+)?(?:available|offered|provided|possible)"
+    r"|relocation\s+(?:support|package|assistance|bonus)\s+(?:is\s+)?(?:available|offered|provided)"
+    r"|or\s+(?:be\s+)?willing\s+to\s+relocate|open\s+to\s+(?:international|candidates\s+from\s+anywhere)",
+    re.I)
+
+
+def local_only_reason(title: str, description: str, needs_sponsorship: bool = True) -> str:
+    """A short quote of the sentence that says the job is only for people who already live or may work in
+    its country ('' if there is none). Sponsorship phrases only count if you need sponsorship."""
+    import html as _html
+    text = re.sub(r"\s+", " ", _html.unescape(f"{title}. {description or ''}"))
+    welcome = bool(_WELCOME_RX.search(text))
+    checks = [_RESIDENCE_RX, _CITIZEN_RX] + ([_WORK_RIGHT_RX] if needs_sponsorship else [])
+    for rx in checks:
+        for m in rx.finditer(text):
+            around = text[max(0, m.start() - 40):m.end() + 80]
+            if _WELCOME_RX.search(around) or (welcome and rx is _WORK_RIGHT_RX):
+                continue
+            if _OPTIONAL.search(text[m.end():m.end() + 40]):  # "...clearance preferred but not required"
+                continue
+            start = max(text.rfind(". ", 0, m.start()) + 2, m.start() - 90)
+            if start > 0 and text[start - 1] not in " .":
+                start = text.find(" ", start) + 1  # begin at a whole word
+            end = text.find(". ", m.end())
+            end = len(text) if end == -1 else min(end + 1, m.end() + 110)
+            return text[start:end].strip()
+    return ""
+
+
+def is_local_only(job: dict, home_country: str = "", needs_sponsorship: bool = True) -> str:
+    """local_only_reason() for a job outside your own country ('' for jobs in your country)."""
+    region = job.get("search_region") or ""
+    if home_country and region and place_name(region).lower() == home_country.strip().lower():
+        return ""
+    return local_only_reason(job.get("title", ""), job.get("description", ""), needs_sponsorship)
+
+
 # --- English-only filter -----------------------------------------------------
 _EN_WORDS = set("the and to of for with you your we our are is in on will be as this that or an".split())
 _OTHER_WORDS = set(("und der die das mit für wir sie ist ein eine bei auf zu den von "      # German

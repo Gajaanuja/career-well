@@ -236,6 +236,14 @@ with st.sidebar:
                                help="Open sites need no sign-up. Adzuna, Jooble and USAJOBS need a free API key "
                                     "(add keys in ⚙️ Settings → 🔌 Job sites & keys). No site charges you anything.")
     selected_source = st.selectbox("Job site", sources)
+    hide_local = st.checkbox(
+        "Hide jobs only for people already living there", value=settings.get("hide_local_only", True),
+        help="Hides jobs outside your country that say you must already live there, be a citizen or permanent "
+             "resident, already have the right to work there, or that they don't sponsor visas (only if your "
+             "Screening answers say you need sponsorship). Applying to those from abroad is a waste of time.")
+    if hide_local != settings.get("hide_local_only", True):
+        settings["hide_local_only"] = hide_local
+        job_agent.save_app_settings(settings)
 
     st.divider()
     c1, c2 = st.columns(2)
@@ -959,6 +967,17 @@ with tab_new:
         and (selected_source == "All" or j.get("source", "LinkedIn/Indeed (scraped)") == selected_source)
         and (selected_access == "All" or job_sources.site_access(j.get("source", "")) == selected_access)
     ]
+    _screen = settings.get("screening_profile") or {}
+    _home = _screen.get("country") or job_agent.CANDIDATE_PROFILE.get("location", "")
+    _needs_visa = (_screen.get("needs_sponsorship") or "Yes") != "No"
+    local_only = {j["job_url"]: job_sources.is_local_only(j, _home, _needs_visa) for j in filtered_jobs}
+    if hide_local:
+        hidden_local = sum(1 for j in filtered_jobs if local_only[j["job_url"]])
+        filtered_jobs = [j for j in filtered_jobs if not local_only[j["job_url"]]]
+        if hidden_local:
+            st.caption(f"🏠 Hid {hidden_local} job(s) that are only for people already living or allowed to work in "
+                       "that country. Untick **Hide jobs only for people already living there** in the sidebar "
+                       "to see them.")
 
     if not filtered_jobs:
         if pending_jobs:
@@ -988,6 +1007,9 @@ with tab_new:
                          "🤖 Agent can auto-fill" + (" & submit" if auto_submit else ""))
                 st.markdown(f"🌐 {job.get('source', 'LinkedIn/Indeed (scraped)')} &nbsp;|&nbsp; {badge}")
                 st.markdown(f"[🔗 Open the job posting]({job['job_url']})")
+                if local_only.get(job["job_url"]):
+                    st.error(f"🏠 Probably only for people already living or allowed to work there: "
+                             f"“{local_only[job['job_url']][:220]}”")
                 started = unfinished.get(job_agent.job_key(job.get("company", ""), job.get("title", "")))
                 if started:
                     st.warning(f"⏳ Started on {started['date']} but not submitted"
