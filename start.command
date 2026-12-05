@@ -1,5 +1,5 @@
 #!/bin/bash
-# Job Finder — double-click to start (macOS), or run ./start.command (macOS/Linux).
+# CareerWell — double-click to start (macOS), or run ./start.command (macOS/Linux).
 # The first run sets everything up (a few minutes); after that it opens straight away.
 cd "$(dirname "$0")" || exit 1
 
@@ -12,7 +12,7 @@ done
 [ -x venv/bin/python ] || [ -n "$PY" ] || fail "Python 3.11 or newer is needed. Install it from https://www.python.org/downloads/ and double-click start.command again."
 
 if [ ! -x venv/bin/python ]; then
-  echo "First run: setting up Job Finder (this takes a few minutes)..."
+  echo "First run: setting up CareerWell (this takes a few minutes)..."
   "$PY" -m venv venv || fail "Couldn't create the Python environment."
 fi
 # (Re)install when requirements.txt changes, e.g. after 'git pull'.
@@ -24,5 +24,5 @@ if [ ! -f venv/.installed ] || [ requirements.txt -nt venv/.installed ]; then
   touch venv/.installed
 fi
 
-echo "Starting Job Finder — it opens in your web browser. Keep this window open while you use it (close it to stop)."
+echo "Starting CareerWell — it opens in your web browser. Keep this window open while you use it (close it to stop)."
 exec venv/bin/python -m streamlit run app.py --server.headless false --browser.gatherUsageStats false

@@ -33,7 +33,21 @@ import job_sources  # noqa: E402
 import screening  # noqa: E402
 import memory  # noqa: E402
 
-st.set_page_config(page_title="Job Finder", page_icon="💼", layout="wide")
+APP_NAME = "CareerWell"
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+st.set_page_config(page_title=APP_NAME, page_icon=os.path.join(ASSETS, "icon.png"), layout="wide")
+
+
+def _logo_path() -> str:
+    """The logo with dark text on a light theme, light text on a dark theme."""
+    try:
+        dark = (st.context.theme.type or "light") == "dark"
+    except AttributeError:
+        dark = False
+    return os.path.join(ASSETS, "logo-dark.svg" if dark else "logo.svg")
+
+
+st.logo(_logo_path(), icon_image=os.path.join(ASSETS, "icon.svg"), size="large")
 
 PREVIEW_DIR = "previews"
 settings = job_agent.load_app_settings()
@@ -60,7 +74,8 @@ if not settings.get("setup_done") and job_agent.profile_ready() and settings.get
     job_agent.save_app_settings(settings)
 
 if not settings.get("setup_done") and not st.session_state.get("skip_setup"):
-    st.title("👋 Welcome to Job Finder")
+    st.image(_logo_path(), width=320)
+    st.title("👋 Welcome to CareerWell")
     st.markdown(
         "It searches job sites for jobs that fit you, tailors your CV and a cover letter to each one, and helps "
         "you fill in the application. **Set up takes about 2 minutes.** Everything you enter stays on this "
@@ -169,7 +184,7 @@ def save_presets(active_names):
 
 
 first_name = job_agent.CANDIDATE_PROFILE.get("first_name") or ""
-st.title("💼 Job Finder")
+st.title(APP_NAME)
 st.caption((f"Hi {first_name}! " if first_name else "")
            + "Jobs from all companies via public job sites and government job services. "
              "Change what you search for in **⚙️ Settings**.")
@@ -215,6 +230,9 @@ with st.sidebar:
     selected_region = st.selectbox("Country / region", regions,
                                    format_func=lambda r: r if r in ("All", "N/A") else job_sources.place_name(r))
     selected_category = st.selectbox("Job type", categories)
+    selected_access = st.radio("Job sites", ["All", job_sources.OPEN_SITES, job_sources.KEY_SITES],
+                               help="Open sites need no sign-up. Adzuna, Jooble and USAJOBS need a free API key "
+                                    "(add keys in ⚙️ Settings → 🔌 Job sites & keys). No site charges you anything.")
     selected_source = st.selectbox("Job site", sources)
 
     st.divider()
@@ -594,8 +612,18 @@ with tab_settings:
     # ---------- 🔌 Job sites & keys ----------
     with s_sources:
         current = {**job_sources.DEFAULT_SOURCES, **settings.get("sources", {})}
-        st.markdown("**Job sites to search** (all companies)")
-        chosen = {k: st.checkbox(label, current[k], key=f"src_{k}") for k, label in job_sources.SOURCE_LABELS.items()}
+        st.caption("No job site charges you anything. Open sites work straight away; the others need a free "
+                   "API key (boxes below) and are skipped until you add one.")
+        show = st.radio("Show", ["All sites", job_sources.OPEN_SITES, job_sources.KEY_SITES], horizontal=True,
+                        key="src_show")
+        chosen = dict(current)
+        for heading, keyed in ((job_sources.OPEN_SITES, False), (job_sources.KEY_SITES, True)):
+            if show not in ("All sites", heading):
+                continue
+            st.markdown(f"**{heading}**")
+            for k, label in job_sources.SOURCE_LABELS.items():
+                if (k in job_sources.KEY_SOURCES) == keyed:
+                    chosen[k] = st.checkbox(label, current[k], key=f"src_{k}")
         st.markdown("**Free API keys** (optional — more countries and more jobs)")
         c1, c2 = st.columns(2)
         jb_key = c1.text_input(f"Jooble API key — [get one]({JOOBLE_KEY_URL})",
@@ -914,8 +942,9 @@ with tab_new:
                                       ((settings.get("job_prefs") or {}).get("adzuna_queries") or [""])[0])
     if portals:
         with st.expander(f"🏛️ Government job sites for your countries ({len(portals)}) — search these by hand"):
-            st.caption("Sweden, Germany, Singapore and USAJOBS (US) are already searched automatically. "
-                       "These official sites have no API, so open them to search yourself:")
+            st.caption("Already searched automatically: EURES (31 European countries incl. Ireland and the "
+                       "Netherlands), Sweden, Germany, Singapore, Canada's Job Bank and USAJOBS (US, free key). "
+                       "These other official sites block automated searches, so open them to search yourself:")
             for country, name, url in portals:
                 st.markdown(f"- **{country}** — [{name}]({url})")
 
@@ -926,6 +955,7 @@ with tab_new:
         and (selected_region == "All" or (j.get("search_region") or "N/A") == selected_region)
         and (selected_category == "All" or j.get("target_category") == selected_category)
         and (selected_source == "All" or j.get("source", "LinkedIn/Indeed (scraped)") == selected_source)
+        and (selected_access == "All" or job_sources.site_access(j.get("source", "")) == selected_access)
     ]
 
     if not filtered_jobs:

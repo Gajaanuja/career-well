@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import requests
 
-USER_AGENT = "job-finder-agent/1.0"
+USER_AGENT = "careerwell/1.0"
 TIMEOUT = 20
 
 # Companies checked by default (all verified to have public boards with security roles).
@@ -57,7 +57,8 @@ DEFAULT_PREFS = {
 # Sources that cover ALL employers. Key-less ones are on by default.
 DEFAULT_SOURCES = {"company_boards": True, "himalayas": True, "remotive": True, "jobicy": True,
                    "weworkremotely": True, "workingnomads": True, "arbeitnow": True, "adzuna": True, "jooble": True,
-                   "gov_sweden": True, "gov_germany": True, "gov_singapore": True, "usajobs": True}
+                   "gov_sweden": True, "gov_germany": True, "gov_singapore": True, "usajobs": True,
+                   "gov_eures": True, "gov_canada": True}
 SOURCE_LABELS = {
     "company_boards": "Company career boards you list (Greenhouse/Lever/Ashby)",
     "himalayas": "Himalayas — remote jobs, all companies",
@@ -71,8 +72,23 @@ SOURCE_LABELS = {
     "gov_sweden": "🏛️ Arbetsförmedlingen (Swedish government job service) — when Sweden is picked",
     "gov_germany": "🏛️ Bundesagentur für Arbeit (German government job service) — when Germany is picked",
     "gov_singapore": "🏛️ MyCareersFuture (Singapore government job portal) — when Singapore is picked",
+    "gov_eures": "🏛️ EURES (the EU's official job portal: national job services of 31 European countries) — "
+                 "when an EU country, Norway, Iceland, Switzerland or Liechtenstein is picked",
+    "gov_canada": "🏛️ Job Bank (Government of Canada) — when Canada is picked",
     "usajobs": "🏛️ USAJOBS (US federal government jobs; most need US citizenship) — when US is picked (free key)",
 }
+# Which sites need a (free) API key and which are open to everyone with no sign-up.
+# None of the sites charge job seekers anything.
+KEY_SOURCES = ("adzuna", "jooble", "usajobs")
+KEY_SOURCE_NAMES = ("Adzuna", "Jooble", "USAJOBS (gov)")  # the "source" a job from them carries
+OPEN_SITES, KEY_SITES = "Open sites (no sign-up)", "Sites with a free API key"
+
+
+def site_access(source_name: str) -> str:
+    """OPEN_SITES or KEY_SITES for a job's "source"."""
+    return KEY_SITES if source_name in KEY_SOURCE_NAMES else OPEN_SITES
+
+
 MIN_HOURS_BETWEEN_FETCHES = 3  # be polite to the free APIs
 CACHE_FILE = ".source_cache.json"
 WORLDWIDE = re.compile(r"worldwide|anywhere|global|international|all countries|no restriction", re.I)
@@ -972,6 +988,105 @@ def fetch_gov_germany() -> list[dict]:
     return jobs
 
 
+# EURES collects the job ads of the national job services of the EU, Norway, Iceland, Switzerland and
+# Liechtenstein (not the UK since Brexit).
+EURES_CODES = {
+    "Europe (Austria)": "at", "Europe (Belgium)": "be", "Europe (Bulgaria)": "bg", "Europe (Croatia)": "hr",
+    "Europe (Cyprus)": "cy", "Europe (Czechia)": "cz", "Europe (Denmark)": "dk", "Europe (Estonia)": "ee",
+    "Europe (Finland)": "fi", "Europe (France)": "fr", "Europe (Germany)": "de", "Europe (Greece)": "gr",
+    "Europe (Hungary)": "hu", "Europe (Ireland)": "ie", "Europe (Italy)": "it", "Europe (Latvia)": "lv",
+    "Europe (Lithuania)": "lt", "Europe (Luxembourg)": "lu", "Europe (Malta)": "mt", "Europe (Netherlands)": "nl",
+    "Europe (Poland)": "pl", "Europe (Portugal)": "pt", "Europe (Romania)": "ro", "Europe (Slovakia)": "sk",
+    "Europe (Slovenia)": "si", "Europe (Spain)": "es", "Europe (Sweden)": "se", "Europe (Iceland)": "is",
+    "Europe (Liechtenstein)": "li", "Europe (Norway)": "no", "Europe (Switzerland)": "ch"}
+_EURES_NAMES = {code.upper(): region[len("Europe ("):-1] for region, code in EURES_CODES.items()}
+
+
+def fetch_gov_eures() -> list[dict]:
+    """EURES job search (the public API its own website uses, no key)."""
+    codes = sorted({EURES_CODES[r] for r in _prefs["regions"] if r in EURES_CODES})
+    if not codes:
+        return []
+    # One search per country, so big job markets (Germany) don't crowd out small ones; with many countries
+    # they're searched in groups to keep the number of requests reasonable.
+    size = 1 if len(codes) <= 6 else 6
+    groups = [codes[i:i + size] for i in range(0, len(codes), size)]
+    jobs = []
+    for q, group in ((q, g) for q in _prefs["adzuna_queries"] for g in groups):
+        body = {"resultsPerPage": 50, "page": 1, "sortSearch": "BEST_MATCH",
+                "keywords": [{"keyword": q, "specificSearchCode": "TITLE"}], "publicationPeriod": "LAST_MONTH",
+                "occupationUris": [], "skillUris": [], "requiredExperienceCodes": [], "positionScheduleCodes": [],
+                "sectorCodes": [], "educationAndQualificationLevelCodes": [], "positionOfferingCodes": [],
+                "locationCodes": group, "euresFlagCodes": [], "otherBenefitsCodes": [], "requiredLanguages": [],
+                "minNumberPost": None, "sessionId": "careerwell"}
+        r = requests.post("https://europa.eu/eures/api/jv-searchengine/public/jv-search/search", json=body,
+                          headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+        r.raise_for_status()
+        for j in r.json().get("jvs") or []:
+            posted = j.get("creationDate")
+            if posted and _too_old(datetime.fromtimestamp(posted / 1000, timezone.utc)):
+                continue
+            country = next(iter(j.get("locationMap") or {}), "")
+            loc = _EURES_NAMES.get(country, country)
+            url = f"https://europa.eu/eures/portal/jv-se/jv-details/{j.get('id')}?lang=en"
+            # Many ads don't fill in the employer field: give each its own reference so different jobs with
+            # the same title aren't taken for duplicates of each other.
+            employer = ((j.get("employer") or {}).get("name") or "").strip()
+            employer = employer or f"Employer named in the ad (ref {str(j.get('id', ''))[-6:]})"
+            job = _make_job(j.get("title", ""), employer, loc, url, _clean_html(j.get("description", "")),
+                            "EURES (gov)")
+            if job:
+                jobs.append(job)
+        time.sleep(0.2)
+    return jobs
+
+
+def _jobbank_description(path: str) -> str:
+    import html as _html
+    try:
+        r = requests.get(f"https://www.jobbank.gc.ca{path}", headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+        m = re.search(r'property="description">(.*?)</', r.text, re.S)
+        return _clean_html(_html.unescape(m.group(1))) if m else ""
+    except requests.RequestException:
+        return ""
+
+
+def fetch_gov_canada() -> list[dict]:
+    """Job Bank, the Government of Canada's job site (its public search pages, no key)."""
+    if not _wants("Canada"):
+        return []
+    import html as _html
+    jobs = []
+    field = lambda cls, art: _html.unescape(re.sub(r"<[^>]+>|\s+", " ", (re.search(
+        rf'<li class="{cls}">(.*?)</li>', art, re.S) or re.search("()", "")).group(1))).strip()
+    for q in _prefs["adzuna_queries"]:
+        r = requests.get("https://www.jobbank.gc.ca/jobsearch/jobsearch", params={"searchstring": q, "sort": "D"},
+                         headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+        r.raise_for_status()
+        for art in re.findall(r"<article.*?</article>", r.text, re.S):
+            m = re.search(r'href="(/jobsearch/jobposting/\d+)', art)
+            title = re.search(r'<span class="noctitle">(.*?)</span>', art, re.S)
+            if not m or not title:
+                continue
+            title = _html.unescape(re.sub(r"\s+", " ", title.group(1))).strip()
+            try:
+                if _too_old(datetime.strptime(field("date", art), "%B %d, %Y").replace(tzinfo=timezone.utc)):
+                    continue
+            except ValueError:
+                pass
+            city = field("location", art).replace("Location", "").strip()
+            loc = f"{city}, Canada" if city else "Canada"
+            if not classify(title) or not region_wanted(region_for(loc)):
+                continue
+            desc = _jobbank_description(m.group(1)) or f"{title} — {field('salary', art)}"
+            job = _make_job(title, field("business", art) or "Unknown Company", loc,
+                            f"https://www.jobbank.gc.ca{m.group(1)}", desc, "Job Bank Canada (gov)")
+            if job:
+                jobs.append(job)
+        time.sleep(0.3)
+    return jobs
+
+
 def fetch_gov_singapore() -> list[dict]:
     """MyCareersFuture, the Singapore government's job portal (no key)."""
     if not _wants("Singapore"):
@@ -1094,7 +1209,8 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
     for name, fn in (("himalayas", fetch_himalayas), ("remotive", fetch_remotive), ("jobicy", fetch_jobicy),
                      ("weworkremotely", fetch_weworkremotely), ("workingnomads", fetch_workingnomads),
                      ("arbeitnow", fetch_arbeitnow), ("gov_sweden", fetch_gov_sweden),
-                     ("gov_germany", fetch_gov_germany), ("gov_singapore", fetch_gov_singapore)):
+                     ("gov_germany", fetch_gov_germany), ("gov_singapore", fetch_gov_singapore),
+                     ("gov_eures", fetch_gov_eures), ("gov_canada", fetch_gov_canada)):
         if not sources.get(name):
             continue
         if not force and _recently_fetched(name):
@@ -1168,7 +1284,8 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
 MANUAL_ONLY_DOMAINS = ("linkedin.com", "indeed.", "glassdoor.", "ziprecruiter.", "monster.", "seek.com",
                        "jobstreet.", "naukri.",
                        # government portals: applying needs your own government login (Login.gov, Singpass, ...)
-                       "usajobs.gov", "mycareersfuture.gov.sg", "arbeitsagentur.de", "arbetsformedlingen.se")
+                       "usajobs.gov", "mycareersfuture.gov.sg", "arbeitsagentur.de", "arbetsformedlingen.se",
+                       "europa.eu", "jobbank.gc.ca")
 
 
 def is_manual_only(url: str) -> bool:

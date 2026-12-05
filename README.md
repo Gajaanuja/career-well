@@ -1,42 +1,131 @@
-# 💼 Job Finder
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="CareerWell logo: free AI job search assistant" width="420">
+  </picture>
+</p>
 
-A job-search helper that runs on your own computer. It:
+# CareerWell: Free AI Job Search Assistant and Job Application Helper
 
-- **Finds jobs from all companies** on public job sites (Himalayas, Remotive, Jobicy, We Work Remotely,
-  Arbeitnow), **government job services** (Sweden, Germany, Singapore) and company career pages, all
-  without any sign-up. Optional free keys add more sites (see [API keys](#api-keys-all-optional)).
-  Search any of 200 countries and remote jobs, for any kind of job, and optionally **only jobs you can do
-  in English**.
-- **Tailors your CV** and writes a **cover letter** for each job (a simple built-in method works without
-  any key; an optional free Gemini AI key makes them much better).
-- **Helps you apply**: opens the application in Chrome, uploads your CV, fills in your details and answers
-  screening questions from your saved answers. It stops at **Submit** so you can check first.
-- **Tracks your applications**, so you never see the same job twice.
+**CareerWell** is a free, open-source **AI job search assistant** that runs on your own computer. It **finds jobs
+in 200 countries**, **tailors your CV and writes a cover letter for every job**, **fills in job applications for
+you**, and **tracks every application** in one simple dashboard. No sign-up, no subscription and no API key
+needed.
 
-## Start it
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
+![Playwright](https://img.shields.io/badge/Playwright-auto--fill-2EAD33?logo=playwright&logoColor=white)
+![Gemini AI](https://img.shields.io/badge/Gemini%20AI-optional-8E75B2?logo=googlegemini&logoColor=white)
+![No API key required](https://img.shields.io/badge/API%20key-not%20required-brightgreen)
+![Windows | macOS | Linux](https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-You need **Python 3.11 or newer** ([download](https://www.python.org/downloads/); on Windows tick
+Built for job seekers who are tired of copying the same details into hundreds of forms: graduates, career
+changers, people moving abroad, and anyone looking for **remote jobs**, **jobs in Europe** or
+**English-speaking jobs abroad**.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Job sites it searches](#job-sites-it-searches)
+- [How it works](#how-it-works)
+- [Quick start (Windows, macOS, Linux)](#quick-start-windows-macos-linux)
+- [API keys (all optional)](#api-keys-all-optional)
+- [Using the dashboard](#using-the-dashboard)
+- [Tips for finding more jobs](#tips-for-finding-more-jobs)
+- [Privacy](#privacy)
+- [FAQ](#faq)
+- [For developers](#for-developers)
+
+---
+
+## Features
+
+### 🔎 Job search across 200 countries
+- **Finds jobs from all companies**, not just a few: public job boards, **government job services** and company
+  career pages, in one search.
+- **Search any of 200 countries**, or whole groups like *English-friendly Europe*, *English-speaking countries*,
+  *Africa*, *Latin America & Caribbean*, *South & Southeast Asia* and *East Asia*.
+- **Remote jobs** that are open to people in your country.
+- **English-only filter**: keep only jobs you can do in English (it checks the ad's language and phrases like
+  *"fluent German required"*).
+- **Any kind of job**: type the job titles you want (*Data Analyst*, *Nurse*, *Accountant*, *iOS Developer*...)
+  and pick your experience level.
+- **Filters** by country, job type, job site, and **open sites vs sites that need a free key**.
+- **Never shows the same job twice**, even when it's posted on several sites.
+
+### 📝 AI CV tailoring and cover letters
+- **Tailors your CV to each job description** (ATS-friendly Word `.docx`), keeping your real experience.
+- **Writes a cover letter for each job** and uploads or pastes it into the application.
+- **CV tools**: best-fit job titles for your CV and a stronger "master CV".
+- Works **without any AI key** (built-in method); a **free Google Gemini key** makes the results much better.
+
+### 🤖 Job application autofill
+- **Opens the application in Chrome, uploads your CV, fills in your details** and answers screening questions
+  (visa, salary, notice period, work authorisation...) from your saved answers.
+- **Learns from you**: questions you answer in the browser are remembered for next time.
+- **Never guesses** personal answers, and **stops at Submit** so you can check first. Auto-submit is off by
+  default.
+
+### 📋 Job application tracker
+- Every application in one list with its status: Applied, Interviewing, Offer, Rejected...
+- **Unfinished applications stay in your list**, so closing a tab by accident never loses a job.
+
+---
+
+## Job sites it searches
+
+| Type | Job sites | Needs |
+|---|---|---|
+| Remote job boards | Himalayas, Remotive, Jobicy, We Work Remotely, Working Nomads | Nothing |
+| Europe job board | Arbeitnow (mostly Germany) | Nothing |
+| 🏛️ Government job services | **EURES**, the EU's job portal (27 EU countries plus Norway, Iceland, Switzerland, Liechtenstein); **Arbetsförmedlingen** (Sweden); **Bundesagentur für Arbeit** (Germany); **MyCareersFuture** (Singapore); **Job Bank** (Canada) | Nothing |
+| Company career pages | Any company on Greenhouse, Lever or Ashby that you add | Nothing |
+| Job search APIs | **Jooble** (60+ countries); **Adzuna** (US, UK, Europe, Australia, Canada, India, Singapore, South Africa, Brazil, Mexico...) | Free key |
+| 🏛️ US government | **USAJOBS** (US federal jobs) | Free key |
+
+For countries whose official job sites block automated searches (such as the UK, Australia, New Zealand, India
+and Japan), the app shows **direct links to their government job portals** so you can search them by hand.
+
+---
+
+## How it works
+
+1. **Search:** pick your job titles and countries; CareerWell searches every site above at once.
+2. **Review:** new jobs appear in a list with the full description, location and source.
+3. **Approve & Apply:** one click tailors your CV, writes a cover letter and opens the application with your
+   details filled in.
+4. **Submit:** you check the form and press Submit yourself.
+5. **Track:** the job moves to *My applications*, where you update its status as you hear back.
+
+---
+
+## Quick start (Windows, macOS, Linux)
+
+You need **Python 3.11 or newer** ([download Python](https://www.python.org/downloads/); on Windows tick
 *"Add python.exe to PATH"*) and **Google Chrome** (recommended).
 
-1. Download this project: the green **Code** button on GitHub → **Download ZIP** (then unzip it), or
-   `git clone <repo-url>`.
-2. Start it:
-   - **Mac:** double-click **`start.command`**. If macOS says it can't be opened, right-click it →
-     **Open** → **Open** (only needed the first time).
+1. **Download CareerWell:** click the green **Code** button on GitHub → **Download ZIP** and unzip it, or run
+   `git clone https://github.com/Gajaanuja/career-well.git`.
+2. **Start it:**
    - **Windows:** double-click **`start.bat`**.
+   - **macOS:** double-click **`start.command`**. If macOS says it can't be opened, right-click it → **Open** →
+     **Open** (only the first time).
    - **Linux:** run `./start.command` in a terminal.
 
-   The first start takes a few minutes while it installs what it needs. After that it opens straight away
-   in your web browser. Keep the black terminal window open while you use it; close it to stop.
-3. Fill in the **2-minute setup page**: your details, your CV (a Word **.docx** file), the job titles you
-   want and the countries to search. It then finds your first jobs. The key boxes at the end are
-   optional: leave them empty if you don't have keys.
+   The first start takes a few minutes while it installs what it needs. After that it opens straight away in
+   your web browser. Keep the terminal window open while you use it; close it to stop.
+3. **Fill in the 2-minute setup page:** your details, your CV (a Word **.docx** file), the job titles you want
+   and the countries to search. It then finds your first jobs. The key boxes are optional: leave them empty.
+
+---
 
 ## API keys (all optional)
 
-**You don't need any API key.** Without keys the app already searches the public job sites and
-government job services above, and uses a simpler built-in method for CVs and cover letters. Each free key
-just adds more:
+**You don't need any API key.** Without keys CareerWell already searches the remote job boards, government job
+services and company career pages above, and uses a built-in method for CVs and cover letters. Each free key
+adds more:
 
 | Key | What it adds | Get it (free) |
 |---|---|---|
@@ -46,53 +135,105 @@ just adds more:
 | USAJOBS (key + your email) | US federal government jobs (most need US citizenship) | [developer.usajobs.gov](https://developer.usajobs.gov/apirequest/) |
 
 Paste them in the app: Gemini in **⚙️ Settings → 🤖 Applying & AI**, the others in
-**⚙️ Settings → 🔌 Job sites & keys**. You can add, change or remove a key any time. A site whose key is
-missing is simply skipped (the search results say so). Keys are saved only on your computer.
+**⚙️ Settings → 🔌 Job sites & keys**. A site whose key is missing is simply skipped. Keys are saved only on your
+computer.
 
-## Using it
+---
+
+## Using the dashboard
 
 | Where | What |
 |---|---|
-| Sidebar → **🔄 Find New Jobs Now** | Searches again. Use the filters below it to narrow the list. |
-| **📥 New jobs** | **✅ Approve & Apply** tailors your CV and opens the application. **✔️ I've applied** if you finished it yourself. **❌ Dismiss** hides a job for good. A job you started but didn't submit stays in the list. |
-| **📋 My applications** | Every job you applied to. Update the status (Interviewing, Offer, ...) as you hear back. |
-| **🧰 CV tools** | Best-fit job titles for your CV, a stronger "master CV", and a demo of a tailored CV. |
-| **⚙️ Settings** | Everything else: |
-| → 👤 Profile & CV | Your details and your CV (upload a new one any time). |
-| → 🎯 Job preferences | Job titles, experience level, countries (or whole groups like *English-friendly Europe*), remote, English-only. Save several sets, e.g. "Data jobs in Europe" and "Remote analyst jobs". |
-| → 🤖 Applying & AI | Auto-fill or normal browser, auto-submit (off by default), cover letters, your Gemini key (optional). |
-| → 📝 Screening answers | Visa, salary, notice period... The agent never guesses these: leave one blank and it leaves that question for you. |
-| → 🔌 Job sites & keys | Turn job sites on/off and add optional free keys (Jooble adds 60+ countries). |
+| Sidebar → **🔄 Find New Jobs Now** | Searches again. Filter the list by country, job type, job site, or **open sites / sites with a free key**. |
+| **📥 New jobs** | **✅ Approve & Apply** tailors your CV and opens the application. **✔️ I've applied** if you finished it yourself. **❌ Dismiss** hides a job for good. |
+| **📋 My applications** | Your job application tracker: update the status as you hear back. |
+| **🧰 CV tools** | Best-fit job titles for your CV, a stronger master CV, and a demo of a tailored CV. |
+| **⚙️ Settings → 👤 Profile & CV** | Your details and your CV (upload a new one any time). |
+| **⚙️ Settings → 🎯 Job preferences** | Job titles, experience level, countries or country groups, remote, English-only. Save several sets, e.g. "Data jobs in Europe" and "Remote analyst jobs". |
+| **⚙️ Settings → 🤖 Applying & AI** | Auto-fill or normal browser, auto-submit (off by default), cover letters, Gemini key. |
+| **⚙️ Settings → 📝 Screening answers** | Visa, salary, notice period... Leave one blank and the agent leaves that question for you. |
+| **⚙️ Settings → 🔌 Job sites & keys** | Turn job sites on or off (open sites and sites with a free key) and add free keys. |
 
-### Tips
+---
 
-- **Few jobs found?** Use shorter job titles ("Analyst" finds more than "Junior Data Analyst"), pick
-  *Any level*, add countries, or add an optional free [Jooble key](https://jooble.org/api/about).
-- **Better CVs and cover letters:** add an optional free [Gemini key](https://aistudio.google.com/apikey) in
-  ⚙️ Settings → 🤖 Applying & AI. Your CV works best with a **Summary** and a **Skills** section.
+## Tips for finding more jobs
+
+- **Use shorter job titles:** "Analyst" finds more than "Junior Data Analyst".
+- **Pick *Any level*** and add more countries or a country group.
+- **Add a free [Jooble key](https://jooble.org/api/about)** for 60+ more countries.
+- **Better CVs and cover letters:** add a free [Gemini key](https://aistudio.google.com/apikey). Your CV works best
+  with a **Summary** and a **Skills** section.
 - **Signing in:** if a job site asks you to sign in, do it in the Chrome window that opens; it's remembered.
-- **LinkedIn / Indeed / government portals** don't allow automated applying, so those open in your normal
+- **LinkedIn, Indeed and government portals** don't allow automated applying, so those open in your normal
   browser for you to apply yourself.
-- **Always check before you submit.** Auto-submit is off by default.
 
-## Your privacy
+---
 
-Everything stays on your computer. Your details, CV, settings, keys, saved logins and application history
-are in git-ignored files (`profile.json`, `app_settings.json`, `.env`, `base_cv.docx`, `.browser_profile/`,
-`applications.json`, ...), so they are never uploaded if you commit or share the project. Information only
-leaves your computer when the app searches job sites, sends your CV and the job text to Gemini (if you add a
-key), or fills in an application you approved.
+## Privacy
 
-## Updating
+**Everything stays on your computer.** Your details, CV, settings, keys, saved logins and application history are
+in git-ignored files (`profile.json`, `app_settings.json`, `.env`, `base_cv.docx`, `.browser_profile/`,
+`applications.json`...), so they are never uploaded if you share the project. Information only leaves your
+computer when the app searches job sites, sends your CV and the job text to Gemini (if you add a key), or fills
+in an application you approved.
 
-If you used `git clone`: run `git pull`, then start it again (new packages install automatically).
+---
+
+## FAQ
+
+**Is CareerWell free?**
+Yes. It's free to use, and none of the job sites it searches charge job seekers. The optional API keys are free.
+
+**Do I need an API key or an account?**
+No. It works out of the box. Free keys (Gemini, Jooble, Adzuna, USAJOBS) only add more jobs and better AI writing.
+
+**Does it apply to jobs automatically?**
+It fills in the application for you, but it stops at Submit so you can check everything. You can turn on
+auto-submit in Settings if you want to.
+
+**Can I search for jobs abroad or visa-sponsored jobs?**
+Yes. Pick any of 200 countries or a group like *English-friendly Europe*, and save your visa and work
+authorisation answers so screening questions are answered correctly.
+
+**Can I find jobs that only need English?**
+Yes. Tick **Only jobs I can do in English** in Job preferences to hide ads written in another language or that
+require another language.
+
+**Does it search government job websites?**
+Yes. It searches EURES (31 European countries), Sweden, Germany, Singapore and Canada automatically, USAJOBS with
+a free key, and links to other countries' official job portals.
+
+**Does it work on Windows and Mac?**
+Yes: Windows (`start.bat`), macOS (`start.command`) and Linux.
+
+**Is it an ATS-friendly CV generator?**
+Yes. Tailored CVs are plain Word documents with standard headings, which applicant tracking systems read well.
+
+**Where is my data stored?**
+Only on your computer, in files that are never committed or shared.
+
+---
 
 ## For developers
 
 ```bash
+git clone https://github.com/Gajaanuja/career-well.git
+cd career-well
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt && playwright install chromium
 streamlit run app.py
 ```
 
-Background check for new jobs with a macOS notification: `python job_agent.py --notify-only`.
+Built with **Python**, **Streamlit** (dashboard), **Playwright** (browser autofill), **python-docx** (CVs and
+cover letters) and **Google Gemini** (optional AI). Job sources live in `job_sources.py`, the agent in
+`job_agent.py`.
+
+Background check for new jobs with a desktop notification (macOS): `python job_agent.py --notify-only`.
+
+**Updating:** if you used `git clone`, run `git pull` and start it again (new packages install automatically).
+
+---
+
+*Keywords: AI job search, job application bot, automated job applications, auto apply to jobs, CV tailoring,
+resume tailoring, AI cover letter generator, job tracker, remote jobs, government jobs, EURES, jobs in Europe,
+English-speaking jobs abroad, open-source job search tool.*

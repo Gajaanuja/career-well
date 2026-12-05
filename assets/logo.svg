@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 200" role="img" aria-label="CareerWell">
+  <g transform="translate(16 20) scale(0.3125)">
+  <defs>
+    <linearGradient id="cw-bg-logo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#cw-bg-logo)"/>
+  <!-- C for Career: a ring open towards the top right -->
+  <path d="M352.4 141.1 A150 150 0 1 0 352.4 370.9" fill="none" stroke="#FFFFFF" stroke-width="48" stroke-linecap="round"/>
+  <!-- the career path rising out of it -->
+  <polyline points="180,318 246,252 290,296 392,194" fill="none" stroke="#FBBF24" stroke-width="38"
+            stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="346,194 392,194 392,240" fill="none" stroke="#FBBF24" stroke-width="38"
+            stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+  <text x="206" y="131" font-family="'Inter','Segoe UI','Helvetica Neue',Helvetica,Arial,sans-serif" font-size="92"
+        font-weight="800" letter-spacing="-2"><tspan fill="#0F172A">Career</tspan><tspan fill="#0D9488">Well</tspan></text>
+</svg>

@@ -1,5 +1,5 @@
 @echo off
-REM Job Finder - double-click to start (Windows).
+REM CareerWell - double-click to start (Windows).
 REM The first run sets everything up (a few minutes); after that it opens straight away.
 cd /d "%~dp0"
 
@@ -7,7 +7,7 @@ if exist venv\Scripts\python.exe goto install
 set "PY=python"
 where py >nul 2>nul && set "PY=py -3"
 %PY% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul || goto nopython
-echo First run: setting up Job Finder (this takes a few minutes)...
+echo First run: setting up CareerWell (this takes a few minutes)...
 %PY% -m venv venv || goto fail
 
 :install
@@ -19,7 +19,7 @@ venv\Scripts\python -m playwright install chromium || goto fail
 echo done> venv\.installed
 
 :run
-echo Starting Job Finder - it opens in your web browser. Keep this window open while you use it (close it to stop).
+echo Starting CareerWell - it opens in your web browser. Keep this window open while you use it (close it to stop).
 venv\Scripts\python -m streamlit run app.py --server.headless false --browser.gatherUsageStats false
 goto :eof
 

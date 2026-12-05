@@ -1,0 +1,9 @@
+# CareerWell brand colours (from assets/logo.svg)
+[theme]
+primaryColor = "#0D9488"
+
+[theme.light]
+primaryColor = "#0D9488"
+
+[theme.dark]
+primaryColor = "#14B8A6"

@@ -594,7 +594,7 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
         count = len(newly_added)
         top_job = newly_added[0]
         send_macos_notification(
-            title=f"Job Agent: {count} New Role{'s' if count > 1 else ''}",
+            title=f"CareerWell: {count} New Role{'s' if count > 1 else ''}",
             subtitle=f"[{top_job['search_region']}] {top_job['title']} at {top_job['company']}",
             message=f"{len(pending_jobs)} total pending. Open the dashboard or run job_agent.py to review."
         )
