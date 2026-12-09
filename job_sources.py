@@ -58,7 +58,8 @@ DEFAULT_PREFS = {
 DEFAULT_SOURCES = {"company_boards": True, "himalayas": True, "remotive": True, "jobicy": True,
                    "weworkremotely": True, "workingnomads": True, "arbeitnow": True, "adzuna": True, "jooble": True,
                    "gov_sweden": True, "gov_germany": True, "gov_singapore": True, "usajobs": True,
-                   "gov_eures": True, "gov_canada": True}
+                   "gov_eures": True, "gov_canada": True,
+                   "linkedin": False}  # LinkedIn: switched on in the 💼 LinkedIn tab (against LinkedIn's terms)
 SOURCE_LABELS = {
     "company_boards": "Company career boards you list (Greenhouse/Lever/Ashby)",
     "himalayas": "Himalayas — remote jobs, all companies",
@@ -593,13 +594,35 @@ def _parse_iso(s: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)  # dates without a time zone are UTC
 
 
+def _iso(dt: datetime | None) -> str | None:
+    """A posting date as text for the saved job list (UTC, ISO 8601)."""
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds") if dt else None
+
+
+def posted_date(job: dict) -> datetime | None:
+    """When the job was posted (None when the site doesn't say)."""
+    return _parse_iso(job.get("posted_at"))
+
+
+def posted_label(job: dict) -> str:
+    """e.g. "Posted today", "Posted 3 days ago (5 Dec 2026)"; says so when the site gave no date."""
+    dt = posted_date(job)
+    if dt is None:
+        found = _parse_iso(job.get("found_at"))
+        return f"Posting date not given (found {found:%-d %b %Y})" if found else "Posting date not given"
+    days = (datetime.now(timezone.utc).date() - dt.date()).days
+    when = ("today" if days <= 0 else "yesterday" if days == 1 else f"{days} days ago" if days < 60
+            else f"{days // 30} months ago")
+    return f"Posted {when} ({dt:%-d %b %Y})"
+
+
 def _get(url: str, **params):
     r = requests.get(url, params=params or None, timeout=TIMEOUT, headers={"User-Agent": USER_AGENT})
     r.raise_for_status()
     return r.json()
 
 
-def _make_job(title, company, location, job_url, description, source, apply_url=None, locations=()):
+def _make_job(title, company, location, job_url, description, source, apply_url=None, locations=(), posted=None):
     category = classify(title)
     if not category:
         return None
@@ -624,6 +647,7 @@ def _make_job(title, company, location, job_url, description, source, apply_url=
         "apply_url": apply_url or job_url,
         "description": description,
         "source": source,
+        "posted_at": _iso(posted),
     }
 
 
@@ -776,10 +800,11 @@ def fetch_greenhouse(board: str) -> list[dict]:
     for j in data.get("jobs", []):
         if _too_old(_parse_iso(j.get("updated_at"))):
             continue
+        posted = _parse_iso(j.get("first_published")) or _parse_iso(j.get("updated_at"))
         company = j.get("company_name") or board.title()
         offices = [o.get("name", "") for o in j.get("offices", [])]
         job = _make_job(j.get("title", ""), company, (j.get("location") or {}).get("name", ""),
-                        j.get("absolute_url"), _clean_html(j.get("content", "")), "Greenhouse", locations=offices)
+                        j.get("absolute_url"), _clean_html(j.get("content", "")), "Greenhouse", locations=offices, posted=posted)
         if job:
             jobs.append(job)
     return jobs
@@ -790,12 +815,13 @@ def fetch_lever(board: str) -> list[dict]:
     jobs = []
     for j in data:
         created = j.get("createdAt")
-        if created and _too_old(datetime.fromtimestamp(created / 1000, tz=timezone.utc)):
+        posted = datetime.fromtimestamp(created / 1000, tz=timezone.utc) if created else None
+        if _too_old(posted):
             continue
         cats = j.get("categories") or {}
         job = _make_job(j.get("text", ""), board.title(), cats.get("location", ""), j.get("hostedUrl"),
                         j.get("descriptionPlain", "") + "\n" + _clean_html(j.get("additionalPlain", "")),
-                        "Lever", apply_url=j.get("applyUrl"), locations=cats.get("allLocations") or [])
+                        "Lever", apply_url=j.get("applyUrl"), locations=cats.get("allLocations") or [], posted=posted)
         if job:
             jobs.append(job)
     return jobs
@@ -810,7 +836,8 @@ def fetch_ashby(board: str) -> list[dict]:
         others = [s.get("location", "") for s in j.get("secondaryLocations") or []]
         loc = j.get("location", "") + (" (Remote)" if j.get("isRemote") else "")
         job = _make_job(j.get("title", ""), board.title(), loc, j.get("jobUrl"),
-                        j.get("descriptionPlain", ""), "Ashby", apply_url=j.get("applyUrl"), locations=others)
+                        j.get("descriptionPlain", ""), "Ashby", apply_url=j.get("applyUrl"), locations=others,
+                        posted=_parse_iso(j.get("publishedAt")))
         if job:
             jobs.append(job)
     return jobs
@@ -827,7 +854,7 @@ def fetch_adzuna(app_id: str, app_key: str) -> list[dict]:
             for j in data.get("results", []):
                 job = _make_job(j.get("title", ""), (j.get("company") or {}).get("display_name", "Unknown Company"),
                                 (j.get("location") or {}).get("display_name", ""), j.get("redirect_url"),
-                                _clean_html(j.get("description", "")), "Adzuna")
+                                _clean_html(j.get("description", "")), "Adzuna", posted=_parse_iso(j.get("created")))
                 if job:
                     job["search_region"] = region  # Adzuna searches are already per country
                     jobs.append(job)
@@ -849,7 +876,7 @@ def _job_from_remote(title, company, restrictions, url, description, source, pos
     return {"title": title.strip(), "company": company or "Unknown Company",
             "location": f"Remote — {loc[:120] or 'Worldwide'}", "search_region": region,
             "target_category": classify(title), "job_url": url, "apply_url": url,
-            "description": description, "source": source}
+            "description": description, "source": source, "posted_at": _iso(posted)}
 
 
 def fetch_himalayas() -> list[dict]:
@@ -976,7 +1003,7 @@ def fetch_arbeitnow() -> list[dict]:
                                        _clean_html(j.get("description", "")), "Arbeitnow", posted)
             else:
                 job = _make_job(j.get("title", ""), j.get("company_name", ""), loc, j.get("url"),
-                                _clean_html(j.get("description", "")), "Arbeitnow")
+                                _clean_html(j.get("description", "")), "Arbeitnow", posted=posted)
             if job:
                 jobs.append(job)
         if not (data.get("links") or {}).get("next"):
@@ -995,11 +1022,13 @@ def fetch_jooble(api_key: str) -> list[dict]:
             r.raise_for_status()
             for j in r.json().get("jobs", []):
                 job = _make_job(j.get("title", ""), j.get("company") or "Unknown Company",
-                                j.get("location") or place, j.get("link"), _clean_html(j.get("snippet", "")), "Jooble")
+                                j.get("location") or place, j.get("link"), _clean_html(j.get("snippet", "")), "Jooble",
+                                posted=_parse_iso(j.get("updated")))
                 if job is None and classify(j.get("title", "")):
                     # Jooble locations are often just a city: trust the country we searched in.
                     job = _make_job(j.get("title", ""), j.get("company") or "Unknown Company", place,
-                                    j.get("link"), _clean_html(j.get("snippet", "")), "Jooble")
+                                    j.get("link"), _clean_html(j.get("snippet", "")), "Jooble",
+                                posted=_parse_iso(j.get("updated")))
                 if job:
                     job["search_region"] = region
                     jobs.append(job)
@@ -1027,7 +1056,8 @@ def fetch_gov_sweden() -> list[dict]:
             apply = (j.get("application_details") or {}).get("url")
             job = _make_job(j.get("headline", ""), (j.get("employer") or {}).get("name") or "Unknown Company", loc,
                             j.get("webpage_url"), (j.get("description") or {}).get("text", ""),
-                            "Arbetsförmedlingen (gov)", apply_url=apply)
+                            "Arbetsförmedlingen (gov)", apply_url=apply,
+                            posted=_parse_iso(j.get("publication_date")))
             if job:
                 jobs.append(job)
         time.sleep(0.3)
@@ -1051,7 +1081,7 @@ def fetch_gov_germany() -> list[dict]:
     tick 'Only jobs I can do in English' to drop the ones that need German."""
     if not _wants("Europe (Germany)"):
         return []
-    jobs = []
+    candidates = {}  # ref -> (search result, title, location); the same job often turns up in several searches
     for q in _prefs["adzuna_queries"]:
         r = requests.get("https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs",
                          params={"was": q, "size": 50, "angebotsart": 1,
@@ -1060,25 +1090,33 @@ def fetch_gov_germany() -> list[dict]:
         r.raise_for_status()
         for j in r.json().get("ergebnisliste") or r.json().get("stellenangebote") or []:
             ref = j.get("referenznummer") or j.get("refnr")
-            if not ref:
+            if not ref or ref in candidates:
                 continue
             places = j.get("stellenlokationen") or [{"adresse": j.get("arbeitsort") or {}}]
             city = ((places[0] or {}).get("adresse") or {}).get("ort", "")
-            url = f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}"
             title = j.get("stellenangebotsTitel") or j.get("titel") or ""
             loc = f"{city}, Germany" if city else "Germany"
-            if not classify(title) or not region_wanted(region_for(loc)):
-                continue
-            details = _ba_details(ref)  # the search list has no description: fetch it for jobs that match
-            partner = details.get("allianzpartnerUrl") or j.get("externeUrl")
-            if partner and not partner.startswith("http"):
-                partner = f"https://{partner}"
-            job = _make_job(title, j.get("firma") or "Unknown Company", loc, url,
-                            _clean_html(details.get("stellenangebotsBeschreibung", "")),
-                            "Bundesagentur für Arbeit (gov)", apply_url=partner or url)
-            if job:
-                jobs.append(job)
+            if classify(title) and region_wanted(region_for(loc)):
+                candidates[ref] = (j, title, loc)
         time.sleep(0.3)
+
+    # The search list has no description: fetch it for the jobs that match, a few at a time.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        all_details = dict(zip(candidates, pool.map(_ba_details, candidates)))
+    jobs = []
+    for ref, (j, title, loc) in candidates.items():
+        details = all_details[ref]
+        url = f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}"
+        partner = details.get("allianzpartnerUrl") or j.get("externeUrl")
+        if partner and not partner.startswith("http"):
+            partner = f"https://{partner}"
+        job = _make_job(title, j.get("firma") or "Unknown Company", loc, url,
+                        _clean_html(details.get("stellenangebotsBeschreibung", "")),
+                        "Bundesagentur für Arbeit (gov)", apply_url=partner or url,
+                        posted=_parse_iso(j.get("aktuelleVeroeffentlichungsdatum")))
+        if job:
+            jobs.append(job)
     return jobs
 
 
@@ -1117,8 +1155,9 @@ def fetch_gov_eures() -> list[dict]:
                           headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
         r.raise_for_status()
         for j in r.json().get("jvs") or []:
-            posted = j.get("creationDate")
-            if posted and _too_old(datetime.fromtimestamp(posted / 1000, timezone.utc)):
+            created = j.get("creationDate")
+            posted = datetime.fromtimestamp(created / 1000, timezone.utc) if created else None
+            if _too_old(posted):
                 continue
             country = next(iter(j.get("locationMap") or {}), "")
             loc = _EURES_NAMES.get(country, country)
@@ -1128,7 +1167,7 @@ def fetch_gov_eures() -> list[dict]:
             employer = ((j.get("employer") or {}).get("name") or "").strip()
             employer = employer or f"Employer named in the ad (ref {str(j.get('id', ''))[-6:]})"
             job = _make_job(j.get("title", ""), employer, loc, url, _clean_html(j.get("description", "")),
-                            "EURES (gov)")
+                            "EURES (gov)", posted=posted)
             if job:
                 jobs.append(job)
         time.sleep(0.2)
@@ -1164,17 +1203,18 @@ def fetch_gov_canada() -> list[dict]:
                 continue
             title = _html.unescape(re.sub(r"\s+", " ", title.group(1))).strip()
             try:
-                if _too_old(datetime.strptime(field("date", art), "%B %d, %Y").replace(tzinfo=timezone.utc)):
-                    continue
+                posted = datetime.strptime(field("date", art), "%B %d, %Y").replace(tzinfo=timezone.utc)
             except ValueError:
-                pass
+                posted = None
+            if _too_old(posted):
+                continue
             city = field("location", art).replace("Location", "").strip()
             loc = f"{city}, Canada" if city else "Canada"
             if not classify(title) or not region_wanted(region_for(loc)):
                 continue
             desc = _jobbank_description(m.group(1)) or f"{title} — {field('salary', art)}"
             job = _make_job(title, field("business", art) or "Unknown Company", loc,
-                            f"https://www.jobbank.gc.ca{m.group(1)}", desc, "Job Bank Canada (gov)")
+                            f"https://www.jobbank.gc.ca{m.group(1)}", desc, "Job Bank Canada (gov)", posted=posted)
             if job:
                 jobs.append(job)
         time.sleep(0.3)
@@ -1195,7 +1235,8 @@ def fetch_gov_singapore() -> list[dict]:
             company = (j.get("hiringCompany") or j.get("postedCompany") or {}).get("name") or "Unknown Company"
             url = meta.get("jobDetailsUrl") or f"https://www.mycareersfuture.gov.sg/job/{j.get('uuid')}"
             job = _make_job(j.get("title", ""), company.title(), "Singapore", url,
-                            _clean_html(j.get("description", "")), "MyCareersFuture (gov)")
+                            _clean_html(j.get("description", "")), "MyCareersFuture (gov)",
+                            posted=_parse_iso(meta.get("newPostingDate")))
             if job:
                 jobs.append(job)
         time.sleep(0.3)
@@ -1221,7 +1262,8 @@ def fetch_usajobs(api_key: str, email: str) -> list[dict]:
                 loc = f"{loc}, United States" if loc else "United States"
             job = _make_job(d.get("PositionTitle", ""), d.get("OrganizationName") or "US Government", loc,
                             d.get("PositionURI"), details.get("JobSummary", ""), "USAJOBS (gov)",
-                            apply_url=(d.get("ApplyURI") or [None])[0])
+                            apply_url=(d.get("ApplyURI") or [None])[0],
+                            posted=_parse_iso(d.get("PublicationStartDate")))
             if job:
                 jobs.append(job)
         time.sleep(0.3)
@@ -1289,16 +1331,26 @@ def _recently_fetched(name: str) -> bool:
     return False
 
 
+SHORT_SOURCE_NAMES = {"himalayas": "Himalayas", "remotive": "Remotive", "jobicy": "Jobicy",
+                 "weworkremotely": "We Work Remotely", "workingnomads": "Working Nomads", "arbeitnow": "Arbeitnow",
+                 "gov_sweden": "Arbetsförmedlingen (Sweden)", "gov_germany": "Bundesagentur (Germany)",
+                 "gov_singapore": "MyCareersFuture (Singapore)", "gov_eures": "EURES (Europe)",
+                 "gov_canada": "Job Bank (Canada)", "jooble": "Jooble", "usajobs": "USAJOBS", "adzuna": "Adzuna"}
+PARALLEL_SEARCHES = 6  # sites searched at the same time (each is a different website)
+
+
 def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str = "", log=print,
               prefs: dict | None = None, sources: dict | None = None, jooble_key: str = "",
-              force: bool = False, usajobs_key: str = "", usajobs_email: str = "") -> list[dict]:
-    """Collects jobs from every enabled source. A failing source is skipped, never fatal.
-    Key-less public APIs are checked at most every few hours (force=True ignores that)."""
+              force: bool = False, usajobs_key: str = "", usajobs_email: str = "", progress=None) -> list[dict]:
+    """Collects jobs from every enabled source, several sites at a time. A failing source is skipped, never
+    fatal. Key-less public APIs are checked at most every few hours (force=True ignores that).
+    progress(done, total, still_running) is called, from this thread, as each site finishes."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     set_preferences(prefs)
     sources = {**DEFAULT_SOURCES, **(sources or {})}
     boards = boards or DEFAULT_BOARDS
     fetchers = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby}
-    all_jobs = []
+    tasks = []  # (log name, name shown in the progress bar, function)
 
     for name, fn in (("himalayas", fetch_himalayas), ("remotive", fetch_remotive), ("jobicy", fetch_jobicy),
                      ("weworkremotely", fetch_weworkremotely), ("workingnomads", fetch_workingnomads),
@@ -1310,21 +1362,11 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
         if not force and _recently_fetched(name):
             log(f"  {name:10} checked less than {MIN_HOURS_BETWEEN_FETCHES}h ago — skipped")
             continue
-        try:
-            found = fn()
-            all_jobs.extend(found)
-            log(f"  {name:10} {len(found)} matching")
-        except Exception as e:
-            log(f"  [Warning] {name} skipped: {str(e)[:100]}")
+        tasks.append((name, SHORT_SOURCE_NAMES[name], fn))
 
     jooble_key = jooble_key or os.environ.get("JOOBLE_API_KEY", "")
     if sources.get("jooble") and jooble_key:
-        try:
-            found = fetch_jooble(jooble_key)
-            all_jobs.extend(found)
-            log(f"  jooble     {len(found)} matching")
-        except Exception as e:
-            log(f"  [Warning] Jooble skipped: {str(e)[:100]}")
+        tasks.append(("jooble", "Jooble", lambda: fetch_jooble(jooble_key)))
     elif sources.get("jooble"):
         log("  jooble     skipped (no API key set)")
 
@@ -1332,12 +1374,7 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
     usajobs_email = usajobs_email or os.environ.get("USAJOBS_EMAIL", "")
     if sources.get("usajobs") and "US" in _prefs["regions"]:
         if usajobs_key and usajobs_email:
-            try:
-                found = fetch_usajobs(usajobs_key, usajobs_email)
-                all_jobs.extend(found)
-                log(f"  usajobs    {len(found)} matching")
-            except Exception as e:
-                log(f"  [Warning] USAJOBS skipped: {str(e)[:100]}")
+            tasks.append(("usajobs", "USAJOBS", lambda: fetch_usajobs(usajobs_key, usajobs_email)))
         else:
             log("  usajobs    skipped (no API key / email set)")
 
@@ -1345,32 +1382,47 @@ def fetch_all(boards: dict | None = None, adzuna_id: str = "", adzuna_key: str =
         boards = {}
     for kind, names in boards.items():
         for name in names:
-            try:
-                found = fetchers[kind](name.strip())
-                all_jobs.extend(found)
-                log(f"  {kind:10} {name:18} {len(found)} matching")
-            except Exception as e:
-                log(f"  [Warning] {kind} board '{name}' skipped: {str(e)[:100]}")
+            tasks.append((f"{kind:10} {name.strip():18}", f"{name.strip()} ({kind.title()})",
+                          lambda f=fetchers[kind], n=name.strip(): f(n)))
+
+    if sources.get("linkedin") and _prefs["regions"]:
+        if not force and _recently_fetched("linkedin"):
+            log(f"  linkedin   checked less than {MIN_HOURS_BETWEEN_FETCHES}h ago — skipped")
+        else:
+            tasks.append(("linkedin", "LinkedIn", fetch_linkedin))
 
     adzuna_id = adzuna_id or os.environ.get("ADZUNA_APP_ID", "")
     adzuna_key = adzuna_key or os.environ.get("ADZUNA_APP_KEY", "")
     if not sources.get("adzuna"):
         pass
     elif adzuna_id and adzuna_key:
-        try:
-            found = fetch_adzuna(adzuna_id, adzuna_key)
-            all_jobs.extend(found)
-            log(f"  adzuna     {len(found)} matching")
-        except Exception as e:
-            log(f"  [Warning] Adzuna skipped: {str(e)[:100]}")
+        tasks.append(("adzuna", "Adzuna", lambda: fetch_adzuna(adzuna_id, adzuna_key)))
     else:
         log("  adzuna     skipped (no API key set)")
 
+    results = {}  # task index -> jobs, so the combined list keeps the same order whatever finishes first
+    running = {t[1] for t in tasks}
+    if progress:
+        progress(0, len(tasks), sorted(running))
+    with ThreadPoolExecutor(max_workers=PARALLEL_SEARCHES) as pool:
+        futures = {pool.submit(fn): (i, name, label) for i, (name, label, fn) in enumerate(tasks)}
+        for done, fut in enumerate(as_completed(futures), 1):
+            i, name, label = futures[fut]
+            try:
+                results[i] = fut.result()
+                log(f"  {name:10} {len(results[i])} matching")
+            except Exception as e:
+                log(f"  [Warning] {name.strip()} skipped: {str(e)[:100]}")
+            running.discard(label)
+            if progress:
+                progress(done, len(tasks), sorted(running))
+
     seen, unique = set(), []
-    for j in all_jobs:
-        if j["job_url"] and j["job_url"] not in seen:
-            seen.add(j["job_url"])
-            unique.append(j)
+    for i in sorted(results):
+        for j in results[i]:
+            if j["job_url"] and j["job_url"] not in seen:
+                seen.add(j["job_url"])
+                unique.append(j)
     return unique
 
 
@@ -1380,6 +1432,89 @@ MANUAL_ONLY_DOMAINS = ("linkedin.com", "indeed.", "glassdoor.", "ziprecruiter.",
                        # government portals: applying needs your own government login (Login.gov, Singpass, ...)
                        "usajobs.gov", "mycareersfuture.gov.sg", "arbeitsagentur.de", "arbetsformedlingen.se",
                        "europa.eu", "jobbank.gc.ca")
+
+
+# --- LinkedIn ----------------------------------------------------------------------
+# LinkedIn's terms forbid automated searching, so this is off unless you turn it on. It uses LinkedIn's public
+# job search (no login, so your account isn't involved) and keeps the number of requests low: one search per
+# country with all your job titles, and a job's description only when you make a CV for it. LinkedIn still
+# blocks searches from your connection for a while if they come too often.
+LINKEDIN_SOURCE = "LinkedIn (found automatically)"
+LINKEDIN_PER_COUNTRY = 30
+
+
+def _text(v) -> str:
+    return "" if v is None or v != v else str(v).strip()  # v != v: pandas' empty value (NaN)
+
+
+def fetch_linkedin() -> list[dict]:
+    import logging
+    from datetime import date
+    from jobspy import scrape_jobs
+    logging.getLogger("JobSpy:Linkedin").setLevel(logging.CRITICAL)
+    query = " OR ".join(f'"{q}"' for q in _prefs["adzuna_queries"])
+    regions = [r for r in _prefs["regions"] if r != "Remote"]
+    jobs, empty = [], 0
+    for n, region in enumerate(regions):
+        if n:
+            time.sleep(2)  # spread the searches out a little
+        df = scrape_jobs(site_name=["linkedin"], search_term=query, location=place_name(region),
+                         results_wanted=LINKEDIN_PER_COUNTRY, hours_old=int(_prefs["max_age_days"]) * 24, verbose=0)
+        if df.empty:
+            empty += 1
+            continue
+        for _, r in df.iterrows():
+            title, url = _text(r.get("title")), linkedin_job_url(_text(r.get("job_url")))
+            category = classify(title)
+            if not category or not url or (_prefs.get("english_only") and not works_in_english(title, "")):
+                continue
+            d = r.get("date_posted")
+            posted = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) if isinstance(d, date) else None
+            jobs.append({"title": title, "company": _text(r.get("company")) or "Unknown Company",
+                         "location": _text(r.get("location")) or place_name(region), "search_region": region,
+                         "target_category": category, "job_url": url, "apply_url": url, "description": "",
+                         "source": LINKEDIN_SOURCE, "posted_at": _iso(posted)})
+    if regions and empty == len(regions):
+        raise RuntimeError("LinkedIn returned no jobs: it is probably blocking searches from your internet "
+                           "connection for now. Try again in a few hours.")
+    return jobs
+
+
+def linkedin_description(job_url: str) -> str:
+    """One LinkedIn job's description from its public page ("" if LinkedIn doesn't give it)."""
+    m = re.search(r"/jobs/view/(\d+)", linkedin_job_url(job_url))
+    if not m:
+        return ""
+    try:
+        r = requests.get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}",
+                         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                                                "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"}, timeout=TIMEOUT)
+    except requests.RequestException:
+        return ""
+    body = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', r.text, re.S) if r.ok else None
+    return _clean_html(body.group(1)) if body else ""
+
+
+LINKEDIN_POSTED = {"Last 24 hours": "r86400", "Last 3 days": "r259200", "Last week": "r604800",
+                   "Last month": "r2592000"}
+
+
+def linkedin_search_url(query: str, place: str = "", posted: str = "Last week", remote: bool = False) -> str:
+    """A LinkedIn job search (newest first) to open in your browser. Nothing is fetched from LinkedIn."""
+    from urllib.parse import urlencode
+    params = {"keywords": query, "location": place or "Worldwide", "sortBy": "DD"}
+    if LINKEDIN_POSTED.get(posted):
+        params["f_TPR"] = LINKEDIN_POSTED[posted]
+    if remote:
+        params["f_WT"] = "2"
+    return "https://www.linkedin.com/jobs/search/?" + urlencode(params)
+
+
+def linkedin_job_url(url: str) -> str:
+    """The clean link of a LinkedIn job, from a link to the job or to a search with that job open
+    (…/jobs/view/123…, …?currentJobId=123…)."""
+    m = re.search(r"(?:/jobs/view/(?:[^/?#]*-)?|currentJobId=)(\d{6,})", url or "")
+    return f"https://www.linkedin.com/jobs/view/{m.group(1)}/" if m else (url or "").strip()
 
 
 def is_manual_only(url: str) -> bool:

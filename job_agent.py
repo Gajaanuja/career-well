@@ -4,6 +4,7 @@ import json
 import re
 import time
 import subprocess
+from datetime import datetime, timezone
 
 
 def _load_env_file(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
@@ -175,23 +176,6 @@ CANDIDATE_PROFILE = PROFILE["contact"]
 STORY = PROFILE["story"]
 screening.DEFAULT_PROFILE.update({k: v for k, v in PROFILE["screening_defaults"].items() if v != ""})
 screening.STORY = STORY
-
-TARGET_ROLES = [
-    {"query": "Junior Information Security Analyst OR SOC Analyst", "level": "Entry-Level InfoSec"},
-    {"query": "Mobile Application Security Engineer OR Android Security", "level": "Mid-Level Mobile AppSec"}
-]
-
-TARGET_LOCATIONS = [
-    {"label": "Sri Lanka",            "location": "Sri Lanka",      "sites": ["linkedin", "google"],           "country_indeed": None},
-    {"label": "US",                   "location": "United States",  "sites": ["linkedin", "indeed", "google"], "country_indeed": "usa"},
-    {"label": "Singapore",            "location": "Singapore",      "sites": ["linkedin", "indeed", "google"], "country_indeed": "singapore"},
-    {"label": "Australia",            "location": "Australia",      "sites": ["linkedin", "indeed", "google"], "country_indeed": "australia"},
-    {"label": "New Zealand",          "location": "New Zealand",    "sites": ["linkedin", "indeed", "google"], "country_indeed": "new zealand"},
-    {"label": "Europe (UK)",          "location": "United Kingdom", "sites": ["linkedin", "indeed", "google"], "country_indeed": "uk"},
-    {"label": "Europe (Germany)",     "location": "Germany",        "sites": ["linkedin", "indeed", "google"], "country_indeed": "germany"},
-    {"label": "Europe (Netherlands)", "location": "Netherlands",    "sites": ["linkedin", "indeed", "google"], "country_indeed": "netherlands"},
-    {"label": "Europe (Ireland)",     "location": "Ireland",        "sites": ["linkedin", "indeed", "google"], "country_indeed": "ireland"},
-]
 
 BASE_CV_PATH = "base_cv.docx"
 SEEN_JOBS_FILE = "seen_jobs.json"
@@ -502,44 +486,46 @@ def save_pending_jobs(pending_list: list):
     with open(PENDING_JOBS_FILE, "w") as f:
         json.dump(pending_list, f, indent=2)
 
-# LinkedIn/Indeed scraping is OFF by default: their terms forbid bots. Set ENABLE_JOBSPY=1 to turn it back on.
-ENABLE_JOBSPY = os.environ.get("ENABLE_JOBSPY", "0") == "1"
+LINKEDIN_JOBS_FILE = "linkedin_jobs.json"  # LinkedIn jobs you pasted in (the app never searches LinkedIn itself)
 
 
-def _scrape_linkedin_indeed() -> list[dict]:
-    """Old jobspy scraper (LinkedIn/Indeed/Google). Only used when ENABLE_JOBSPY=1."""
-    import pandas as pd
-    from jobspy import scrape_jobs
-    frames = []
-    for loc in TARGET_LOCATIONS:
-        for role in TARGET_ROLES:
-            kwargs = {"site_name": loc["sites"], "search_term": role["query"],
-                      "google_search_term": f"{role['query']} jobs in {loc['location']}",
-                      "location": loc["location"], "results_wanted": 3, "hours_old": 72}
-            if loc["country_indeed"]:
-                kwargs["country_indeed"] = loc["country_indeed"]
-            try:
-                jobs = scrape_jobs(**kwargs)
-                if not jobs.empty:
-                    jobs["target_category"] = role["level"]
-                    jobs["search_region"] = loc["label"]
-                    frames.append(jobs)
-            except Exception as e:
-                print(f"  [Warning] Skipped {loc['label']} ({role['level']}): {e}")
-    if not frames:
-        return []
-    df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["job_url"])
-    return [{"title": str(r.get("title", "Unknown Role")), "company": str(r.get("company", "Unknown Company")),
-             "location": str(r.get("location", "N/A")), "search_region": str(r.get("search_region", "N/A")),
-             "target_category": str(r.get("target_category", "N/A")), "job_url": str(r.get("job_url", "")).strip(),
-             "description": str(r.get("description", "")), "source": "LinkedIn/Indeed (scraped)"}
-            for _, r in df.iterrows()]
+def load_linkedin_jobs() -> list:
+    if os.path.exists(LINKEDIN_JOBS_FILE):
+        with open(LINKEDIN_JOBS_FILE, "r") as f:
+            return json.load(f)
+    return []
+
+
+def save_linkedin_jobs(jobs: list):
+    with open(LINKEDIN_JOBS_FILE, "w") as f:
+        json.dump(jobs, f, indent=2)
+
+
+def add_linkedin_jobs(found: list, seen_urls: set, tracker_keys: set) -> int:
+    """Puts newly found LinkedIn jobs at the top of the LinkedIn list (not ones you removed or applied to)."""
+    jobs = load_linkedin_jobs()
+    urls = {j["job_url"] for j in jobs}
+    keys = {job_key(j.get("company", ""), j.get("title", "")) for j in jobs}
+    scan_time = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    new = []
+    for job in found:
+        key = job_key(job.get("company", ""), job.get("title", ""))
+        if job["job_url"] in urls or key in keys or already_handled(job, seen_urls, tracker_keys):
+            continue
+        job["found_at"] = scan_time
+        new.append(job)
+        urls.add(job["job_url"])
+        keys.add(key)
+    if new:
+        new.sort(key=lambda j: j.get("posted_at") or "", reverse=True)
+        save_linkedin_jobs(new + jobs)
+    return len(new)
 
 
 LAST_SEARCH_LOG: list[str] = []  # per-source results of the last search, shown in the dashboard
 
 
-def scrape_and_queue_new_roles(force: bool = False) -> list:
+def scrape_and_queue_new_roles(force: bool = False, progress=None) -> list:
     print("Checking job APIs (all companies) and your company boards...\n")
     settings = load_app_settings()
     removed = prune_pending_jobs()
@@ -568,12 +554,17 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
         usajobs_key=settings.get("usajobs_api_key", ""),
         usajobs_email=settings.get("usajobs_email", ""),
         force=force,
+        progress=progress,
     )
-    if ENABLE_JOBSPY:
-        found += _scrape_linkedin_indeed()
+    linkedin_found = [j for j in found if j.get("source") == job_sources.LINKEDIN_SOURCE]
+    found = [j for j in found if j.get("source") != job_sources.LINKEDIN_SOURCE]
+    if linkedin_found:
+        added = add_linkedin_jobs(linkedin_found, seen_urls, tracker_keys)
+        print(f"{added} new LinkedIn job(s) added to the LinkedIn tab.")
 
     pending_keys = {job_key(j.get("company", ""), j.get("title", "")) for j in pending_jobs}
     newly_added, skipped = [], 0
+    scan_time = datetime.now(timezone.utc).isoformat(timespec="seconds")  # one stamp for this whole search
     for job in found:
         url = job.get("job_url", "")
         key = job_key(job.get("company", ""), job.get("title", ""))
@@ -582,7 +573,7 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
         if already_handled(job, seen_urls, tracker_keys):
             skipped += 1
             continue
-        pending_jobs.append(job)
+        job["found_at"] = scan_time
         pending_urls.add(url)
         pending_keys.add(key)
         newly_added.append(job)
@@ -590,6 +581,9 @@ def scrape_and_queue_new_roles(force: bool = False) -> list:
         print(f"Skipped {skipped} job(s) you already applied to or dismissed.")
 
     if newly_added:
+        # Newest search first, newest posting first within it.
+        newly_added.sort(key=lambda j: j.get("posted_at") or "", reverse=True)
+        pending_jobs = newly_added + pending_jobs
         save_pending_jobs(pending_jobs)
         count = len(newly_added)
         top_job = newly_added[0]
