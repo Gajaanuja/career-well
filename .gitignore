@@ -12,6 +12,7 @@ app_settings.json
 applications.json
 applications_log.json
 pending_jobs.json
+linkedin_jobs.json
 pending_jobs.backup.json
 seen_jobs.json
 .source_cache.json

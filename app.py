@@ -2,6 +2,7 @@ import importlib
 import os
 import sys
 import time
+from datetime import datetime, timezone
 import streamlit as st
 
 
@@ -62,11 +63,25 @@ JOOBLE_KEY_URL = "https://jooble.org/api/about"
 
 
 def find_jobs_now():
-    with st.spinner("Searching job sites for you — this can take a minute..."):
-        before = len(job_agent.load_pending_jobs())
-        job_agent.scrape_and_queue_new_roles(force=True)
-        st.session_state["found_msg"] = f"Found {len(job_agent.load_pending_jobs()) - before} new job(s)."
-        st.session_state["search_log"] = list(job_agent.LAST_SEARCH_LOG)
+    bar = st.progress(0.0, text="Getting ready to search job sites...")
+    started = time.time()
+
+    def progress(done: int, total: int, running: list[str]):
+        if not total:
+            return
+        waiting = ", ".join(running[:3]) + (f" and {len(running) - 3} more" if len(running) > 3 else "")
+        bar.progress(done / total, text=f"Searched {done} of {total} job sites ({int(time.time() - started)}s)"
+                                        + (f" — still searching: {waiting}" if waiting else ""))
+
+    before = len(job_agent.load_pending_jobs())
+    before_li = len(job_agent.load_linkedin_jobs())
+    job_agent.scrape_and_queue_new_roles(force=True, progress=progress)
+    bar.progress(1.0, text="Done — adding new jobs to your list")
+    new_li = len(job_agent.load_linkedin_jobs()) - before_li
+    st.session_state["found_msg"] = (f"Found {len(job_agent.load_pending_jobs()) - before} new job(s)"
+                                     + (f" and {new_li} on LinkedIn (💼 LinkedIn tab)" if new_li else "")
+                                     + f" in {int(time.time() - started)}s.")
+    st.session_state["search_log"] = list(job_agent.LAST_SEARCH_LOG)
 
 
 # --- First run: a short setup page -------------------------------------------------
@@ -223,19 +238,30 @@ with st.sidebar:
     job_agent.prune_pending_jobs()  # hide jobs already applied to / dismissed, and cross-site duplicates
     pending_jobs = job_agent.load_pending_jobs()
     seen_urls = job_agent.load_seen_jobs()
+    linkedin_jobs = job_agent.load_linkedin_jobs()
 
-    regions = ["All"] + sorted({j.get("search_region") or "N/A" for j in pending_jobs})
+    regions = ["All"] + sorted({j.get("search_region") or "N/A" for j in pending_jobs + linkedin_jobs})
     sources = ["All"] + sorted({j.get("source", "LinkedIn/Indeed (scraped)") for j in pending_jobs})
-    categories = ["All"] + sorted({j.get("target_category", "N/A") for j in pending_jobs})
+    categories = ["All"] + sorted({j.get("target_category", "N/A") for j in pending_jobs + linkedin_jobs})
 
-    st.subheader("Filter the list")
+    st.subheader("Filter the lists")
+    st.caption("Country, job type, date posted and sort apply to 📥 New jobs and 💼 LinkedIn.")
     selected_region = st.selectbox("Country / region", regions,
                                    format_func=lambda r: r if r in ("All", "N/A") else job_sources.place_name(r))
     selected_category = st.selectbox("Job type", categories)
     selected_access = st.radio("Job sites", ["All", job_sources.OPEN_SITES, job_sources.KEY_SITES],
                                help="Open sites need no sign-up. Adzuna, Jooble and USAJOBS need a free API key "
                                     "(add keys in ⚙️ Settings → 🔌 Job sites & keys). No site charges you anything.")
-    selected_source = st.selectbox("Job site", sources)
+    selected_source = st.selectbox("Job site", sources, help="📥 New jobs only.")
+    POSTED_WITHIN = {"Any time": None, "Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7,
+                     "Last 14 days": 14, "Last 30 days": 30}
+    selected_posted = st.selectbox(
+        "Date posted", list(POSTED_WITHIN),
+        help="Only show jobs posted within this time. Jobs whose site doesn't give a posting date are hidden "
+             "when a time is picked.")
+    sort_by = st.radio("Sort by", ["Newest found first", "Newest posted first", "Oldest posted first"],
+                       help="Newest found first: jobs from your latest search are at the top, newest posting "
+                            "first. Jobs without a posting date go to the end.")
     hide_local = st.checkbox(
         "Hide jobs only for people already living there", value=settings.get("hide_local_only", True),
         help="Hides jobs outside your country that say you must already live there, be a citizen or permanent "
@@ -255,8 +281,27 @@ with st.sidebar:
 tracker = job_agent.load_tracker()
 tracker_keys = {job_agent.job_key(e["company"], e["title"]) for e in tracker if e["status"] != job_agent.UNFINISHED}
 unfinished = job_agent.unfinished_keys()
-tab_new, tab_apps, tab_cv, tab_settings = st.tabs(
-    ["📥 New jobs", f"📋 My applications ({len(tracker)})", "🧰 CV tools", "⚙️ Settings"])
+
+
+def filter_and_sort(jobs: list) -> list:
+    """The sidebar's country, job type, date posted and sort, for any list of jobs."""
+    now = datetime.now(timezone.utc)
+    max_days = POSTED_WITHIN[selected_posted]
+    jobs = [j for j in jobs
+            if (selected_region == "All" or (j.get("search_region") or "N/A") == selected_region)
+            and (selected_category == "All" or j.get("target_category", "N/A") == selected_category)
+            and (not max_days or ((d := job_sources.posted_date(j)) and (now - d).total_seconds() <= max_days * 86400))]
+    dated = [j for j in jobs if job_sources.posted_date(j)]
+    dated.sort(key=job_sources.posted_date, reverse=sort_by != "Oldest posted first")
+    jobs = dated + [j for j in jobs if not job_sources.posted_date(j)]
+    if sort_by == "Newest found first":  # stable sort: within one search, newest posting stays first
+        jobs.sort(key=lambda j: j.get("found_at") or "", reverse=True)
+    return jobs
+
+
+tab_new, tab_linkedin, tab_apps, tab_cv, tab_settings = st.tabs(
+    ["📥 New jobs", f"💼 LinkedIn ({len(linkedin_jobs)})", f"📋 My applications ({len(tracker)})", "🧰 CV tools",
+     "⚙️ Settings"])
 
 # ===================================== ⚙️ Settings =====================================
 # (Written first: the other tabs use these settings.)
@@ -946,6 +991,153 @@ with tab_apps:
     st.caption("Jobs in this list, and jobs you dismiss, never show up again in 📥 New jobs — "
                "even when another site lists the same job.")
 
+# ===================================== 💼 LinkedIn =====================================
+with tab_linkedin:
+    st.markdown("Get a CV and cover letter tailored to each LinkedIn job, then apply on LinkedIn yourself.")
+    _sources = {**job_sources.DEFAULT_SOURCES, **(settings.get("sources") or {})}
+    li_auto = st.toggle(
+        "Find LinkedIn jobs automatically when I click 🔄 Find New Jobs Now", value=_sources["linkedin"],
+        help="Searches LinkedIn's public job listings (no login) once per country with all your job titles. "
+             "LinkedIn's terms don't allow this. If searches come too often, LinkedIn blocks them from your "
+             "internet connection for a few hours. Your LinkedIn account isn't used.")
+    if li_auto != _sources["linkedin"]:
+        settings["sources"] = {**(settings.get("sources") or {}), "linkedin": li_auto}
+        job_agent.save_app_settings(settings)
+        st.rerun()
+    if li_auto:
+        st.caption("⚠️ This goes against LinkedIn's terms. LinkedIn may block searches from your connection for a "
+                   "few hours if you search often; the other job sites keep working. A job's description is "
+                   "fetched from LinkedIn when you make its CV.")
+    else:
+        st.caption("Off: find jobs on LinkedIn yourself and paste them below.")
+
+    _prefs = settings.get("job_prefs") or {}
+    _titles = _prefs.get("adzuna_queries") or [""]
+    _places = [job_sources.place_name(r) for r in _prefs.get("regions", []) if r != "Remote"]
+    with st.expander("🔎 Search LinkedIn for your jobs (opens in your browser, newest first)",
+                     expanded=not linkedin_jobs):
+        c1, c2, c3 = st.columns([2, 2, 1.4])
+        li_title = c1.selectbox("Job title", _titles, key="li_title")
+        li_place = c2.selectbox("Country", _places + ["Worldwide"], key="li_place")
+        li_posted = c3.selectbox("Posted", list(job_sources.LINKEDIN_POSTED), index=2, key="li_posted")
+        li_remote = st.checkbox("Remote only", key="li_remote")
+        st.link_button(f"Open LinkedIn: {li_title or 'jobs'} in {li_place}",
+                       job_sources.linkedin_search_url(li_title, li_place, li_posted, li_remote),
+                       type="primary")
+
+    with st.expander("➕ Add a LinkedIn job", expanded=not linkedin_jobs):
+        st.caption("On LinkedIn, open the job, copy its link from the address bar, then select the text of the "
+                   "**About the job** section and copy it. The better the description, the better your CV fits.")
+        with st.form("add_linkedin", clear_on_submit=True):
+            li_url = st.text_input("Job link *", placeholder="https://www.linkedin.com/jobs/view/1234567890/")
+            c1, c2, c3 = st.columns(3)
+            li_job_title = c1.text_input("Job title *")
+            li_company = c2.text_input("Company *")
+            li_location = c3.text_input("Location")
+            li_desc = st.text_area("Job description *", height=200,
+                                   placeholder="Paste the 'About the job' text here")
+            if st.form_submit_button("Add job", type="primary"):
+                url = job_sources.linkedin_job_url(li_url)
+                missing = [n for v, n in ((url, "the job link"), (li_job_title.strip(), "the job title"),
+                                          (li_company.strip(), "the company"),
+                                          (li_desc.strip(), "the job description")) if not v]
+                if missing:
+                    st.error("Please add " + ", ".join(missing) + ".")
+                elif any(j["job_url"] == url for j in linkedin_jobs):
+                    st.warning("That job is already in your LinkedIn list.")
+                else:
+                    linkedin_jobs.insert(0, {
+                        "title": li_job_title.strip(), "company": li_company.strip(),
+                        "location": li_location.strip() or "N/A", "job_url": url, "apply_url": url,
+                        "description": li_desc.strip(), "source": "LinkedIn (added by you)",
+                        "found_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                    job_agent.save_linkedin_jobs(linkedin_jobs)
+                    st.rerun()
+
+    if not linkedin_jobs:
+        st.info("No LinkedIn jobs yet. " + ("Click **🔄 Find New Jobs Now** in the sidebar, or add one above."
+                                            if li_auto else "Add one above."))
+    shown_li = filter_and_sort(linkedin_jobs)
+    if linkedin_jobs:
+        f1, f2 = st.columns([3, 2])
+        li_filter = f1.text_input("🔍 Search title, company or place", key="li_filter",
+                                  placeholder="e.g. iOS, Google, London")
+        li_docs = f2.radio("Show", ["All", "CV made", "No CV yet"], horizontal=True, key="li_docs")
+        if li_filter:
+            shown_li = [j for j in shown_li if li_filter.lower() in " ".join(
+                (j["title"], j["company"], j.get("location", ""))).lower()]
+        if li_docs != "All":
+            shown_li = [j for j in shown_li if bool(j.get("cv_path")) == (li_docs == "CV made")]
+        st.caption(f"Showing {len(shown_li)} of {len(linkedin_jobs)} LinkedIn job(s). Country, job type, date "
+                   "posted and sort are in the sidebar.")
+        if not shown_li:
+            st.info("No LinkedIn jobs match the filters. Set the sidebar filters back to **All** / **Any time**.")
+    _latest_li = max((j.get("found_at") or "" for j in linkedin_jobs), default="")
+    for li_job in shown_li:
+        li_idx = next(i for i, j in enumerate(linkedin_jobs) if j is li_job)
+        li_key = f"li_{li_job['job_url']}"
+        with st.container(border=True):
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                is_new = li_job.get("source") == job_sources.LINKEDIN_SOURCE and li_job.get("found_at") == _latest_li
+                st.subheader(("🆕 " if is_new else "") + f"{li_job['title']} — {li_job['company']}")
+                st.markdown(f"📍 {li_job.get('location', 'N/A')} &nbsp;|&nbsp; 🗓️ {job_sources.posted_label(li_job)}"
+                            f" &nbsp;|&nbsp; [🔗 Open on LinkedIn]({li_job['job_url']})")
+                if li_job.get("description"):
+                    with st.expander("View job description"):
+                        st.write(li_job["description"])
+                else:
+                    st.caption("The description is fetched from LinkedIn when you make the CV.")
+            has_docs = li_job.get("cv_path") and os.path.exists(li_job["cv_path"])
+            with col2:
+                make_docs = st.button("🔄 Make them again" if has_docs else "📝 Make CV & cover letter",
+                                      key=f"make_{li_key}", type="secondary" if has_docs else "primary",
+                                      width="stretch")
+                if st.button("✔️ I've applied", key=f"applied_{li_key}", width="stretch",
+                             help="Records it in 📋 My applications and takes it off this list."):
+                    job_agent.record_application(li_job, li_job.get("cv_path", ""), "Applied", "Applied on LinkedIn")
+                    linkedin_jobs.pop(li_idx)
+                    job_agent.save_linkedin_jobs(linkedin_jobs)
+                    st.rerun()
+                if st.button("🗑️ Remove", key=f"remove_{li_key}", width="stretch",
+                             help="Removes it for good: it won't be found again."):
+                    seen_urls.add(li_job["job_url"])
+                    job_agent.save_seen_jobs(seen_urls)
+                    linkedin_jobs.pop(li_idx)
+                    job_agent.save_linkedin_jobs(linkedin_jobs)
+                    st.rerun()
+            if make_docs and not li_job.get("description"):
+                with st.spinner("Getting the job description from LinkedIn..."):
+                    li_job["description"] = job_sources.linkedin_description(li_job["job_url"])
+                job_agent.save_linkedin_jobs(linkedin_jobs)
+                if not li_job["description"]:
+                    make_docs = False
+                    st.session_state[f"need_desc_{li_key}"] = True
+            if st.session_state.get(f"need_desc_{li_key}") and not li_job.get("description"):
+                st.warning("LinkedIn didn't give the description (it may be blocking for now). Open the job, copy "
+                           "the **About the job** text and paste it here:")
+                pasted = st.text_area("Job description", key=f"desc_{li_key}", height=150)
+                if st.button("Save description and make CV & cover letter", key=f"save_desc_{li_key}",
+                             type="primary") and pasted.strip():
+                    li_job["description"] = pasted.strip()
+                    job_agent.save_linkedin_jobs(linkedin_jobs)
+                    st.session_state.pop(f"need_desc_{li_key}", None)
+                    make_docs = True
+            if make_docs:
+                cv = make_cv(li_job["title"], li_job["company"], li_job.get("description", ""))
+                with st.spinner("Writing your cover letter..."):
+                    cover = job_agent.write_cover_letter(li_job["title"], li_job["company"],
+                                                         li_job.get("description", ""), use_ai=use_ai, cv_path=cv)
+                li_job.update(cv_path=cv, cover_path=cover, cv_source=st.session_state.get("cv_source", ""))
+                job_agent.save_linkedin_jobs(linkedin_jobs)
+                has_docs = True
+            if has_docs:
+                st.session_state["cv_source"] = li_job.get("cv_source", "")
+                with st.expander("📄 Your tailored CV", expanded=make_docs):
+                    show_cv(li_job["cv_path"], li_key)
+                if li_job.get("cover_path") and os.path.exists(li_job["cover_path"]):
+                    show_cover_letter(li_job["cover_path"], li_key, expanded=make_docs)
+
 # ===================================== 📥 New jobs =====================================
 with tab_new:
     portals = job_sources.gov_portals((settings.get("job_prefs") or {}).get("regions", []),
@@ -962,11 +1154,11 @@ with tab_new:
     filtered_jobs = [
         j for j in pending_jobs
         if job_agent.job_key(j.get("company", ""), j.get("title", "")) not in tracker_keys
-        and (selected_region == "All" or (j.get("search_region") or "N/A") == selected_region)
-        and (selected_category == "All" or j.get("target_category") == selected_category)
         and (selected_source == "All" or j.get("source", "LinkedIn/Indeed (scraped)") == selected_source)
         and (selected_access == "All" or job_sources.site_access(j.get("source", "")) == selected_access)
     ]
+    filtered_jobs = filter_and_sort(filtered_jobs)
+    latest_scan = max((j.get("found_at") or "" for j in pending_jobs), default="")
     _screen = settings.get("screening_profile") or {}
     _home = _screen.get("country") or job_agent.CANDIDATE_PROFILE.get("location", "")
     _needs_visa = (_screen.get("needs_sponsorship") or "Yes") != "No"
@@ -996,7 +1188,8 @@ with tab_new:
             col1, col2 = st.columns([3, 1])
 
             with col1:
-                st.subheader(f"{job['title']} — {job['company']}")
+                st.subheader(("🆕 " if latest_scan and job.get("found_at") == latest_scan else "")
+                             + f"{job['title']} — {job['company']}")
                 region = job.get("search_region") or "N/A"
                 st.markdown(
                     f"📍 **{job_sources.place_name(region) if region not in ('N/A', 'Remote') else region}** "
@@ -1006,6 +1199,7 @@ with tab_new:
                 badge = ("👤 Apply yourself — this site doesn't allow automated applying" if manual else
                          "🤖 Agent can auto-fill" + (" & submit" if auto_submit else ""))
                 st.markdown(f"🌐 {job.get('source', 'LinkedIn/Indeed (scraped)')} &nbsp;|&nbsp; {badge}")
+                st.markdown(f"🗓️ {job_sources.posted_label(job)}")
                 st.markdown(f"[🔗 Open the job posting]({job['job_url']})")
                 if local_only.get(job["job_url"]):
                     st.error(f"🏠 Probably only for people already living or allowed to work there: "
