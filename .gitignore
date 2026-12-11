@@ -21,8 +21,11 @@ learned_answers.json
 base_cv.docx
 base_cv.backup.docx
 master_cv.docx
+polished_cv.docx
+polished_cv.pdf
 CV_*.docx
 CoverLetter_*.docx
+Applications/
 previews/
 
 # --- Logs ---

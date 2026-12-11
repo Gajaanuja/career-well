@@ -14,7 +14,7 @@ _MTIMES = sys.modules.setdefault("_job_finder_mtimes", type(sys)("_job_finder_mt
 
 def _load_fresh_modules():
     changed = False
-    for name in ("job_sources", "screening", "salary", "memory", "job_agent"):  # job_agent last: it imports the others
+    for name in ("job_sources", "screening", "salary", "memory", "pdf_export", "job_agent"):  # job_agent last: it imports the others
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
         try:
             mtime = os.path.getmtime(path)
@@ -712,7 +712,7 @@ with tab_settings:
 
 
 # --- Helpers (used by the job cards and CV tools) ---
-def make_cv(title: str, company: str, description: str, output_dir: str = ".") -> str:
+def make_cv(title: str, company: str, description: str, output_dir: str | None = None) -> str:
     with st.spinner("Tailoring your CV..."):
         path = job_agent.tailor_cv(title, company, description, use_ai=use_ai, output_dir=output_dir)
     source = job_agent.LAST_TAILOR_SOURCE or "offline"
@@ -732,12 +732,21 @@ def show_cv(path: str, key: str):
                 st.markdown(f"#### {text}")
             else:
                 st.markdown(text.replace("\t", " ").replace("\n", "  \n"))
-    c1, c2 = st.columns(2)
+    pdf = job_agent.pdf_path_for(path)
+    c1, c2, c3, c4 = st.columns(4)
+    if os.path.exists(pdf):
+        with open(pdf, "rb") as f:
+            c1.download_button("⬇️ Download PDF", f.read(), file_name=os.path.basename(pdf), mime="application/pdf",
+                               key=f"dl_pdf_{key}", width="stretch", type="primary")
+    else:
+        c1.caption("No PDF copy (see the terminal for why).")
     with open(path, "rb") as f:
-        c1.download_button("⬇️ Download .docx", f.read(), file_name=os.path.basename(path),
+        c2.download_button("⬇️ Download .docx", f.read(), file_name=os.path.basename(path),
                            key=f"dl_{key}", width="stretch")
-    if c2.button("📂 Open in Word / Pages", key=f"open_{key}", width="stretch"):
+    if c3.button("📝 Open in Word / Pages", key=f"open_{key}", width="stretch"):
         job_agent.open_file(path)
+    if c4.button("📂 Show in folder", key=f"reveal_{key}", width="stretch"):
+        job_agent.open_file(path, reveal=True)
 
 
 def remove_from_queue(job: dict):
@@ -762,9 +771,15 @@ def show_cover_letter(path: str, key: str, expanded: bool = False):
     with st.expander(f"✉️ Cover letter — via {job_agent.LAST_COVER_SOURCE or 'saved file'}", expanded=expanded):
         st.caption(f"`{os.path.abspath(path)}`")
         st.markdown(job_agent.read_cover_letter(path).replace("\n\n", "\n\n"))
+        c1, c2 = st.columns(2)
+        pdf = job_agent.pdf_path_for(path)
+        if os.path.exists(pdf):
+            with open(pdf, "rb") as f:
+                c1.download_button("⬇️ Download cover letter (PDF)", f.read(), file_name=os.path.basename(pdf),
+                                   mime="application/pdf", key=f"dl_cover_pdf_{key}", width="stretch")
         with open(path, "rb") as f:
-            st.download_button("⬇️ Download cover letter (.docx)", f.read(), file_name=os.path.basename(path),
-                               key=f"dl_cover_{key}")
+            c2.download_button("⬇️ Download cover letter (.docx)", f.read(), file_name=os.path.basename(path),
+                               key=f"dl_cover_{key}", width="stretch")
 
 
 def apply_to_job(job: dict, idx: int, tailored_path: str | None = None):
@@ -872,6 +887,45 @@ with tab_cv:
                 job_agent.save_app_settings(cur)
                 st.session_state["prefs_saved"] = job_sources.BEST_FIT_SET
                 st.rerun()
+
+    # --- Polish: better wording, exactly the same layout ---
+    with st.expander("✨ Polish my CV — better wording, exactly the same layout",
+                     expanded=bool(st.session_state.get("polish_open"))):
+        st.caption("Gemini fixes grammar, spelling, flow and tense across your CV. The new wording is written back "
+                   "into the same paragraphs, so headings, bullets, bold parts, spacing and page layout stay exactly "
+                   "as they are. Names, dates, numbers and your contact lines are never changed.")
+        with st.popover("Rules Gemini follows"):
+            st.code(job_agent.DOCUMENT_EDITOR_RULES, language=None, wrap_lines=True)
+        if st.button("Polish my CV", type="primary", key="make_polish", disabled=not job_agent.gemini_available()):
+            st.session_state["polish_open"] = True
+            with st.spinner("Gemini is polishing your CV..."):
+                path = job_agent.polish_cv()
+            if path:
+                st.session_state["polish_changes"] = list(job_agent.LAST_POLISH_CHANGES)
+                st.session_state["polish_model"] = job_agent.LAST_POLISH_MODEL
+            else:
+                st.warning("Gemini is busy or unavailable right now — try again in a minute.")
+        if not job_agent.gemini_available():
+            st.caption("Needs Gemini: add a free key in ⚙️ Settings → 🤖 Applying & AI.")
+        if os.path.exists(job_agent.POLISHED_CV_PATH):
+            st.session_state["cv_source"] = f"polished CV · {st.session_state.get('polish_model', 'Gemini')}"
+            changes = st.session_state.get("polish_changes")
+            if changes is not None:
+                with st.expander(f"What changed ({len(changes)} paragraph(s))", expanded=bool(changes)):
+                    if not changes:
+                        st.write("Nothing needed changing.")
+                    for before, after in changes:
+                        st.markdown(f"~~{before}~~  \n**→** {after}")
+            show_cv(job_agent.POLISHED_CV_PATH, "polished")
+            st.caption("Check the changes, then switch. Your current CV is kept as base_cv.backup.docx.")
+            c1, c2 = st.columns(2)
+            if c1.button("✅ Use as my base CV", key="use_polished", width="stretch"):
+                job_agent.use_as_base_cv(job_agent.POLISHED_CV_PATH)
+                st.success("Done — new tailored CVs and cover letters now start from the polished CV.")
+            if os.path.exists(job_agent.BASE_CV_BACKUP_PATH) and c2.button(
+                    "↩️ Restore my previous CV", key="restore_base_polish", width="stretch"):
+                job_agent.restore_previous_base_cv()
+                st.success("Restored your previous base CV.")
 
     # --- Master CV: XYZ achievements, weak content removed ---
     with st.expander("⭐ Master CV — XYZ achievements, nothing that hurts your chances",

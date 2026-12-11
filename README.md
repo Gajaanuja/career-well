@@ -233,7 +233,41 @@ cover letters) and **Google Gemini** (optional AI). Job sources live in `job_sou
 
 Background check for new jobs with a desktop notification (macOS): `python job_agent.py --notify-only`.
 
-**Updating:** if you used `git clone`, run `git pull` and start it again (new packages install automatically).
+### Updating to the latest version (git pull)
+
+If you installed with `git clone`, stop CareerWell (close its window, or press `Ctrl+C` in the terminal), then:
+
+```bash
+cd career-well
+git pull
+```
+
+Then start it again:
+
+- **macOS / Linux:** `./start.command` (it installs any new packages by itself).
+- **Windows:** delete the `venv` folder, then double-click `start.bat` (it sets everything up again).
+- **Running it by hand:** install any new packages first:
+
+  ```bash
+  source venv/bin/activate            # Windows: venv\Scripts\activate
+  pip install -r requirements.txt
+  streamlit run app.py
+  ```
+
+`git pull` never touches your own data: your profile, settings, CVs, the `Applications` folder, your job lists
+and your application history are not part of the repository.
+
+If `git pull` says *your local changes would be overwritten*, you changed one of the app's files. To keep
+your change and still update, run `git stash`, then `git pull`, then `git stash pop`. To throw your change
+away, run `git checkout -- .` and then `git pull`.
+
+To update to a branch that hasn't been merged into `master` yet:
+
+```bash
+git fetch
+git checkout branch-name
+git pull
+```
 
 ---
 
