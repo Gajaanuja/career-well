@@ -29,7 +29,9 @@ import job_sources
 import screening
 import salary
 import memory
+from pdf_export import docx_to_pdf, pdf_path_for  # noqa: F401  (pdf_path_for is used by app.py)
 from docx import Document
+from docx.oxml.ns import qn
 from docx.shared import Pt
 from playwright.sync_api import sync_playwright
 
@@ -301,6 +303,14 @@ def _import_old_log() -> list[dict]:
     return entries
 
 
+def _short_path(path: str) -> str:
+    """Applications/Acme/Engineer/Your_Name_CV.docx (relative to the app folder when inside it)."""
+    if not path:
+        return ""
+    rel = os.path.relpath(os.path.abspath(path))
+    return os.path.basename(path) if rel.startswith("..") else rel
+
+
 def record_application(job: dict, cv_path: str, status: str, notes: str = ""):
     """Adds (or updates) a job in the tracker."""
     entries = load_tracker()
@@ -310,7 +320,7 @@ def record_application(job: dict, cv_path: str, status: str, notes: str = ""):
     if entry is None:
         entry = {"date": time.strftime("%Y-%m-%d"), "company": job.get("company", ""), "title": job.get("title", ""),
                  "location": job.get("location", ""), "source": job.get("source", ""),
-                 "job_url": job.get("job_url", ""), "cv": os.path.basename(cv_path or ""), "status": status,
+                 "job_url": job.get("job_url", ""), "cv": _short_path(cv_path), "status": status,
                  "notes": notes}
         entries.append(entry)
     else:
@@ -780,9 +790,59 @@ def _find_skills_paragraphs(paragraphs) -> list:
     return _section_body(paragraphs, idx) if idx is not None else []
 
 
-def _extract_cv_skills(paragraphs) -> list[str]:
-    text = " , ".join(p.text for p in _find_skills_paragraphs(paragraphs))
+SKILL_LINE = re.compile(r"^\s*([^:,;]{2,60}):\s*(.+)$", re.S)  # "Programming Languages: Java, Python"
+
+
+def _split_skills(text: str) -> list[str]:
     return [s.strip(" •-\t.") for s in re.split(r"[,;\n•|]", text) if s.strip(" •-\t.")]
+
+
+def _extract_cv_skills(paragraphs) -> list[str]:
+    """The skills on the CV, without category labels ("Mobile Development: Android" -> "Android")."""
+    skills = []
+    for p in _find_skills_paragraphs(paragraphs):
+        m = SKILL_LINE.match(p.text)
+        skills += _split_skills(m.group(2) if m else p.text)
+    return skills
+
+
+def _write_skill_lines(paras: list, highlighted: str) -> bool:
+    """A skills section written as "Category: skill, skill" lines keeps its lines and their formatting: the skills
+    inside each line, and the lines themselves, are put in the order of the tailored list (most relevant first).
+    Skills the tailored list adds go to the line they fit best."""
+    lines = [SKILL_LINE.match(p.text) for p in paras]
+    if not paras or not all(lines):
+        return False
+    wanted = _split_skills(highlighted)
+    rank = {sk.lower(): i for i, sk in reversed(list(enumerate(wanted)))}
+    groups = [{"label": m.group(1).strip(), "skills": _split_skills(m.group(2)), "p": p} for m, p in zip(lines, paras)]
+    known = {sk.lower() for g in groups for sk in g["skills"]}
+    words = lambda t: set(re.findall(r"[a-z0-9+#]+", t.lower())) - {"and", "the", "of", "development", "skills"}
+    for extra in (sk for sk in wanted if sk.lower() not in known):
+        best = max(groups, key=lambda g: len(words(extra) & words(g["label"] + " " + " ".join(g["skills"]))))
+        if words(extra) & words(best["label"] + " " + " ".join(best["skills"])):
+            best["skills"].append(extra)
+            known.add(extra.lower())
+    big = len(wanted) + 1000
+    for g in groups:
+        order = {sk: i for i, sk in enumerate(g["skills"])}
+        g["skills"].sort(key=lambda sk: (rank.get(sk.lower(), big), order[sk]))
+        g["best"] = min((rank.get(sk.lower(), big) for sk in g["skills"]), default=big)
+    for p, g in zip(paras, sorted(groups, key=lambda g: g["best"])):  # stable: untouched lines keep their order
+        _set_skill_line(p, g["label"], ", ".join(g["skills"]))
+    return True
+
+
+def _set_skill_line(p, label: str, skills: str):
+    """Writes "label: skills" into a paragraph, keeping a differently formatted (e.g. bold) label run."""
+    runs = [r for r in p.runs if r.text]
+    if len(runs) >= 2 and runs[0].text.strip().endswith(":") and (runs[0].bold != runs[1].bold or
+                                                                  runs[0].font.name != runs[1].font.name):
+        runs[0].text, runs[1].text = f"{label}:", f" {skills}"
+        for r in runs[2:]:
+            r._element.getparent().remove(r._element)
+    else:
+        _set_paragraph_text(p, f"{label}: {skills}")
 
 
 def _set_paragraph_text(p, text: str):
@@ -825,7 +885,9 @@ def _apply_updates(doc, updates: dict) -> list[str]:
     if not done_summary:
         done_summary = _replace_section(_find_summary_paragraphs(paragraphs), updates["tailored_summary"])
     if not done_skills:
-        done_skills = _replace_section(_find_skills_paragraphs(doc.paragraphs), updates["highlighted_skills"])
+        skill_paras = _find_skills_paragraphs(doc.paragraphs)
+        done_skills = (_write_skill_lines(skill_paras, updates["highlighted_skills"])
+                       or _replace_section(skill_paras, updates["highlighted_skills"]))
 
     missing = [name for name, ok in (("summary", done_summary), ("skills", done_skills)) if not ok]
     for name in missing:
@@ -833,7 +895,8 @@ def _apply_updates(doc, updates: dict) -> list[str]:
     return missing
 
 
-def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool = True, output_dir: str = ".") -> str:
+def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool = True,
+              output_dir: str | None = None) -> str:
     """Creates a tailored CV. Uses Gemini when available, otherwise an offline fallback. Never raises on API errors."""
     global LAST_TAILOR_SOURCE
     ensure_base_cv_exists()
@@ -841,13 +904,17 @@ def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool =
     cv_text = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
     cv_skills = _extract_cv_skills(doc.paragraphs)
     job_description = "" if str(job_description).strip().lower() == "nan" else str(job_description or "")
+    summary_words = len(" ".join(p.text for p in _find_summary_paragraphs(doc.paragraphs)).split()) or 70
 
     updates = None
     if use_ai and gemini_available():
         prompt = f"""
     Tailor {CANDIDATE_PROFILE["full_name"] or "the candidate"}'s Professional Summary and Technical Skills to align with the job description below.
     Keep all factual {STORY["facts_to_keep"] or "experience, education, projects and certifications"} strictly accurate.
-    Return ONLY a JSON object with keys: "tailored_summary" (3-4 sentences, CV style with no personal pronouns) and "highlighted_skills" (comma-separated string, most job-relevant first).
+    Return ONLY a JSON object with keys: "tailored_summary" (CV style with no personal pronouns, about {summary_words} words: within ±10% of the current summary's length so the CV's page layout doesn't change) and "highlighted_skills" (comma-separated string, most job-relevant first).
+    The tailored text goes back into the CV's existing paragraphs, so follow these editing rules (the summary may be
+    reworded for this job, but keep its facts):
+{DOCUMENT_EDITOR_RULES}
     "highlighted_skills" must only contain skills that are supported by the CV below. Do not invent tools or experience.
     {MASTER_CV_PROMPT} For this job, that means:
 {XYZ_RULES}
@@ -868,15 +935,36 @@ def tailor_cv(job_title: str, company: str, job_description: str, use_ai: bool =
         updates = _offline_tailor(job_title, company, job_description, cv_skills, cv_text)
         LAST_TAILOR_SOURCE = "offline"
 
-    safe_company = "".join(c if c.isalnum() else "_" for c in company)[:25]
-    safe_title = "".join(c if c.isalnum() else "_" for c in job_title)[:25]
-    os.makedirs(output_dir, exist_ok=True)
-    output_filename = os.path.join(output_dir, f"CV_{safe_company}_{safe_title}.docx")
+    folder = job_folder(company, job_title, output_dir)
+    os.makedirs(folder, exist_ok=True)
+    output_filename = os.path.join(folder, f"{_name_for_files()}_CV.docx")
 
     _apply_updates(doc, updates)
 
     doc.save(output_filename)
+    docx_to_pdf(output_filename)
     return os.path.abspath(output_filename)
+
+
+# --- Where tailored CVs and cover letters go ----------------------------------------
+# Applications/<Company>/<Role>/<Your_Name>_CV.docx (+ .pdf) and <Your_Name>_Cover_Letter.docx (+ .pdf):
+# the file name is what the employer sees, so it's just your name.
+APPLICATIONS_DIR = "Applications"
+
+
+def _folder_name(text: str, fallback: str) -> str:
+    name = re.sub(r"[^\w &().,'-]+", " ", text or "", flags=re.UNICODE)
+    return re.sub(r"\s+", " ", name).strip(" .")[:60] or fallback
+
+
+def job_folder(company: str, job_title: str, base: str | None = None) -> str:
+    return os.path.join(base or APPLICATIONS_DIR, _folder_name(company, "Company"), _folder_name(job_title, "Role"))
+
+
+def _name_for_files() -> str:
+    name = re.sub(r"[^\w]+", "_", CANDIDATE_PROFILE.get("full_name") or "", flags=re.UNICODE).strip("_")
+    return name or "My"
+
 
 # --- Cover letters -------------------------------------------------------
 LAST_COVER_SOURCE = None
@@ -884,8 +972,10 @@ PLACEHOLDER = re.compile(r"\[[^\]]{2,40}\]|\{[a-z_ ]+\}|<[A-Za-z ]+>|lorem ipsum
 
 
 def cover_letter_path_for(cv_path: str) -> str:
-    """CV_Acme_Engineer.docx -> CoverLetter_Acme_Engineer.docx (same folder)."""
+    """Your_Name_CV.docx -> Your_Name_Cover_Letter.docx (same folder). Older files: CV_X.docx -> CoverLetter_X.docx."""
     folder, name = os.path.split(cv_path or "")
+    if name.endswith("_CV.docx"):
+        return os.path.join(folder, name[:-len("_CV.docx")] + "_Cover_Letter.docx")
     return os.path.join(folder, "CoverLetter_" + (name[3:] if name.startswith("CV_") else name))
 
 
@@ -941,6 +1031,31 @@ XYZ_RULES = """- Write achievements with the XYZ formula (Accomplished [X] as me
 - Leave out anything that hurts the candidate's chances: duty lists with no outcome ("responsible for..."),
   clichés, first-person filler, unrelated or outdated items that don't support the target roles, and
   personal details (age, photo, marital status, religion, ID numbers)."""
+# How Gemini edits a document: wording only, never the layout. Used by "Polish my CV" (which follows it
+# literally, paragraph by paragraph) and by CV tailoring.
+DOCUMENT_EDITOR_RULES = """Role & Objective
+You are a precision document editor. Your job is to enhance the clarity, grammar, tone, and readability of the
+provided document while strictly preserving its exact structure, layout, and formatting.
+
+Non-Negotiable Layout Preservation Rules
+1. Do Not Alter Structural Hierarchy: Keep every heading level, section order, and section break identical to the
+   original. Never promote body text to a heading or demote a heading to body text.
+2. Preserve Lists & Tables Exactly: Keep bulleted lists as bullets and numbered lists as numbers. Do not merge list
+   items into paragraphs or convert paragraphs into lists. Keep the exact number of rows, columns, and cell
+   positions in all tables. Edit only the text inside the cells.
+3. Maintain Line & Paragraph Boundaries: Keep the same paragraph count and line-break structure. Do not insert
+   extra blank lines, horizontal rules, decorative symbols, or page breaks.
+4. Preserve Inline Formatting & Placeholders: Keep existing bold, italics, code, footnotes, references, citations,
+   field codes, and [PLACEHOLDERS] intact in their original positions.
+5. No Unrequested Additions or Deletions: Do not add introductory summaries, concluding remarks, callout boxes, or
+   extra sections. Keep all original data, numbers, dates, and proper nouns unchanged.
+
+Allowed Text Enhancements
+- Fix spelling, grammar, punctuation, and awkward phrasing.
+- Improve sentence flow and word choice without significantly expanding text length (stay within ±10% of the
+  original paragraph/cell length so page flow and table sizing do not break).
+- Standardize terminology and tense consistency across sections."""
+POLISHED_CV_PATH = "polished_cv.docx"
 MASTER_CV_PATH = "master_cv.docx"
 BASE_CV_BACKUP_PATH = "base_cv.backup.docx"
 LAST_MASTER_NOTES: dict = {}
@@ -958,6 +1073,199 @@ def _cv_header_lines(doc) -> list[str]:
         if len(t) <= 120:
             lines.append(t)
     return lines
+
+
+class _CvBuilder:
+    """Writes a new CV into a copy of your CV, cloning its own paragraphs as templates: the result keeps your
+    styles, fonts, sizes, colours, spacing, margins, page size and bullet numbering."""
+
+    def __init__(self, base):
+        from copy import deepcopy
+        self._copy = deepcopy
+        self.doc = Document(BASE_CV_PATH)
+        paras = base.paragraphs
+        first_heading = next((i for i, p in enumerate(paras) if i and _is_heading(p)), len(paras))
+        is_list = lambda p: (p.style is not None and p.style.name.lower().startswith("list")) or (
+            p._p.pPr is not None and p._p.pPr.numPr is not None)
+        body = paras[first_heading:]
+        self.head_paras = [p for p in paras[:first_heading] if p.text.strip()]
+        self.t_heading = next((p for p in body if _is_heading(p)), None)
+        self.t_bullet = next((p for p in body if is_list(p) and p.text.strip()), None)
+        self.t_entry = next((p for p in body if not _is_heading(p) and not is_list(p)
+                             and any(r.bold for r in p.runs if r.text.strip())), None)
+        self.t_text = next((p for p in body if not _is_heading(p) and not is_list(p) and p.text.strip()
+                            and not any(r.bold for r in p.runs if r.text.strip())), None)
+        root = self.doc.element.body
+        self.end = root.find(qn("w:sectPr"))
+        for el in list(root):
+            if el is not self.end:
+                root.remove(el)
+
+    def _append(self, el):
+        if self.end is not None:
+            self.end.addprevious(el)
+        else:
+            self.doc.element.body.append(el)
+
+    def header(self):
+        """Your name and contact lines, copied exactly as they are."""
+        for p in self.head_paras:
+            self._append(self._copy(p._p))
+        if not self.head_paras:
+            self.doc.add_paragraph(CANDIDATE_PROFILE.get("full_name") or "Your Name")
+
+    def _clone(self, template, segments: list[tuple[str, bool]], style: str | None = None):
+        from docx.text.paragraph import Paragraph
+        if template is None:
+            p = self.doc.add_paragraph(style=style if style in [s.name for s in self.doc.styles] else None)
+            if self.end is not None:
+                self.end.addprevious(p._p)
+            for text, bold in segments:
+                p.add_run(text).bold = bold or None
+            return p
+        el = self._copy(template._p)
+        runs = [r for r in template.runs if r.text]
+        bold_rpr = next((r._r.rPr for r in runs if r.bold and r._r.rPr is not None), None)
+        plain_rpr = next((r._r.rPr for r in runs if not r.bold and r._r.rPr is not None), None)
+        for child in list(el):
+            if child.tag != qn("w:pPr"):
+                el.remove(child)
+        self._append(el)
+        p = Paragraph(el, template._parent)
+        for text, bold in segments:
+            run = p.add_run()
+            rpr = bold_rpr if bold else plain_rpr
+            if rpr is not None:
+                run._r.insert(0, self._copy(rpr))
+            run.text = text
+            if bold and not run.bold:
+                run.bold = True
+        return p
+
+    def heading(self, text: str):
+        self._clone(self.t_heading, [(text, False)], "Heading 1")
+
+    def text(self, text: str):
+        self._clone(self.t_text, [(text, False)])
+
+    def entry(self, title: str, rest: str = ""):
+        self._clone(self.t_entry, [(title, True)] + ([(rest, False)] if rest else []))
+
+    def bullet(self, text: str):
+        self._clone(self.t_bullet, [(text, False)], "List Bullet")
+
+
+LAST_POLISH_CHANGES: list[tuple[str, str]] = []
+LAST_POLISH_MODEL = ""
+
+
+def _segments(p) -> list[list]:
+    """A paragraph's runs, grouped where the formatting changes (e.g. a bold job title, then normal text)."""
+    groups, key_of = [], lambda r: (bool(r.bold), bool(r.italic), bool(r.underline), r.font.name, r.font.size)
+    for r in p.runs:
+        if groups and key_of(groups[-1][-1]) == key_of(r):
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    return groups
+
+
+def _write_segment(runs: list, text: str):
+    """Puts new text into a group of same-formatted runs. When each extra run starts a new line (one run per line
+    break), every run keeps its own lines, so the document's structure doesn't change; otherwise the first run
+    takes all the text."""
+    old = [r.text for r in runs]
+    if len(runs) > 1 and all(t.startswith("\n") for t in old[1:]) and "".join(old).count("\n") == text.count("\n"):
+        lines, pieces, i = text.split("\n"), [], old[0].count("\n") + 1
+        pieces.append("\n".join(lines[:i]))
+        for t in old[1:]:
+            n = t.count("\n")
+            pieces.append("\n" + "\n".join(lines[i:i + n]))
+            i += n
+        for r, piece in zip(runs, pieces):
+            r.text = piece
+        return
+    runs[0].text = text
+    for r in runs[1:]:
+        r.text = ""
+
+
+def polish_cv(src: str = BASE_CV_PATH, dest: str = POLISHED_CV_PATH) -> str | None:
+    """Gemini improves the wording of your CV following DOCUMENT_EDITOR_RULES, and the new text is written back
+    into the same paragraphs and runs: headings, bullets, bold parts, spacing and layout can't change.
+    Returns the path of the polished copy, or None if Gemini isn't available. Never raises."""
+    global LAST_POLISH_CHANGES, LAST_POLISH_MODEL
+    if not gemini_available():
+        return None
+    ensure_base_cv_exists()
+    doc = Document(src)
+    paras = list(doc.paragraphs) + [p for t in doc.tables for row in t.rows for c in row.cells for p in c.paragraphs]
+    items = []
+    for p in paras:
+        groups = _segments(p)
+        texts = ["".join(r.text for r in g) for g in groups]
+        joined = "".join(texts)
+        # Contact lines and links stay exactly as they are.
+        if not joined.strip() or re.search(r"https?://|www\.|@|\+?\d[\d ()-]{7,}", joined):
+            continue
+        items.append((p, groups, texts))
+    payload = [{"id": i, "kind": ("heading" if _is_heading(p) else "bullet" if (
+        p.style is not None and p.style.name.lower().startswith("list")) or (
+        p._p.pPr is not None and p._p.pPr.numPr is not None) else "paragraph"), "segments": texts}
+               for i, (p, _, texts) in enumerate(items)]
+    prompt = f"""{DOCUMENT_EDITOR_RULES}
+
+How this document is given to you: a CV as a JSON list of paragraphs in order. Each paragraph is split into
+"segments" wherever its formatting changes (for example a bold job title segment, then a normal segment with the
+company and dates). Edit the text only.
+- Return every paragraph with the same "id", the same number of segments, in the same order. Each edited segment
+  stays in its place (a bold title segment stays the title).
+- Keep each segment's leading and trailing spaces and line breaks (\n).
+- Headings: fix only spelling or capitalisation. Job titles, company names, dates, places, tools and numbers:
+  unchanged.
+- Stay within ±10% of each segment's length.
+- Tense: bullets under a current role (its dates end in "Present" or "Current") stay in the present tense; bullets
+  under past roles use the past tense.
+Return ONLY JSON: {{"paragraphs": [{{"id": 0, "segments": ["..."]}}]}}
+
+CV:
+{json.dumps(payload, ensure_ascii=False)}
+"""
+    got = _gemini_json(prompt, label="CV polish", per_call=90, total=180)
+    if not got or not isinstance(got[0], dict):
+        return None
+    data, model = got
+    edited = {e.get("id"): e.get("segments") for e in data.get("paragraphs") or [] if isinstance(e, dict)}
+    digits = lambda t: sorted(re.findall(r"\d+", t))
+    changes = []
+    for i, (p, groups, texts) in enumerate(items):
+        new = edited.get(i)
+        if not isinstance(new, list) or len(new) != len(texts):
+            continue  # Gemini changed the paragraph's structure: keep the original
+        new = [str(x) for x in new]
+        old_text, new_text = "".join(texts), "".join(new)
+        if new_text == old_text or digits(new_text) != digits(old_text) or not (
+                0.75 * len(old_text) <= len(new_text) <= 1.3 * len(old_text) + 10):
+            continue  # numbers or dates changed, or the length moved too far: keep the original
+        for g, orig, text in zip(groups, texts, new):
+            lead, trail = orig[:len(orig) - len(orig.lstrip())], orig[len(orig.rstrip()):]
+            _write_segment(g, lead + text.strip() + trail if orig.strip() else orig)
+        changes.append((old_text, new_text))
+    doc.save(dest)
+    docx_to_pdf(dest)
+    LAST_POLISH_CHANGES, LAST_POLISH_MODEL = changes, model
+    return os.path.abspath(dest)
+
+
+def use_as_base_cv(path: str) -> bool:
+    """Makes a CV (polished or master) the base CV that tailoring and cover letters start from (old one backed up)."""
+    if not os.path.exists(path):
+        return False
+    import shutil
+    if os.path.exists(BASE_CV_PATH):
+        shutil.copyfile(BASE_CV_PATH, BASE_CV_BACKUP_PATH)
+    shutil.copyfile(path, BASE_CV_PATH)
+    return True
 
 
 def create_master_cv() -> str | None:
@@ -978,6 +1286,8 @@ Rules:
 - Professional Summary: 3-4 sentences, no personal pronouns, broad enough to customize for different roles.
 - Technical Skills: grouped by category, only skills the CV supports.
 - Experience: newest first, 2-5 XYZ bullets per role (fewer for short or unrelated roles).
+- Tense: bullets for a current role (dates ending in "Present") use the present tense ("Build", "Lead");
+  bullets for past roles use the past tense.
 - Projects: the strongest ones, 1-2 XYZ bullets each.
 - Contact details and links are kept automatically: don't output or mention them.
 - In "removed", list what you dropped or cut down and why (short). In "metrics_to_add", list places where a
@@ -998,21 +1308,17 @@ CV:
     data, model = got
     txt = lambda v: str(v or "").strip()
 
-    doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name, style.font.size = "Calibri", Pt(10.5)
-    header = _cv_header_lines(base) or [CANDIDATE_PROFILE.get("full_name") or "Your Name"]
-    doc.add_heading(header[0], level=0)
-    if header[1:]:
-        doc.add_paragraph("\n".join(header[1:]))
+    # Built from your own CV's paragraphs (title, contact lines, headings, bold entry lines, bullets), so the master
+    # CV has exactly your fonts, sizes, colours, spacing, margins and bullet style.
+    b = _CvBuilder(base)
+    b.header()
+    b.heading("Professional Summary")
+    b.text(txt(data.get("summary")))
 
-    doc.add_heading("Professional Summary", level=1)
-    doc.add_paragraph(txt(data.get("summary")))
-
-    doc.add_heading("Technical Skills", level=1)
+    b.heading("Technical Skills")
     skills = data.get("skills") or []
     if isinstance(skills, str):
-        doc.add_paragraph(skills)
+        b.text(skills)
     for group in skills if isinstance(skills, list) else []:
         if isinstance(group, dict):
             items = ", ".join(txt(x) for x in group.get("items") or [] if txt(x))
@@ -1020,53 +1326,46 @@ CV:
         else:
             line = txt(group)
         if line:
-            doc.add_paragraph(line)
+            b.text(line)
 
-    doc.add_heading("Experience", level=1)
+    b.heading("Experience")
     for job in data.get("experience") or []:
         if not isinstance(job, dict):
             continue
-        p = doc.add_paragraph()
-        p.add_run(txt(job.get("title"))).bold = True
         where = ", ".join(x for x in (txt(job.get("company")), txt(job.get("location"))) if x)
         rest = " | ".join(x for x in (where, txt(job.get("dates"))) if x)
-        if rest:
-            p.add_run(f" — {rest}")
-        for b in job.get("bullets") or []:
-            if txt(b):
-                doc.add_paragraph(txt(b), style="List Bullet")
+        b.entry(txt(job.get("title")), f" — {rest}" if rest else "")
+        for bullet in job.get("bullets") or []:
+            if txt(bullet):
+                b.bullet(txt(bullet))
 
     if data.get("projects"):
-        doc.add_heading("Projects", level=1)
+        b.heading("Projects")
         for proj in data["projects"]:
             if not isinstance(proj, dict):
                 continue
-            doc.add_paragraph().add_run(txt(proj.get("name"))).bold = True
-            for b in proj.get("bullets") or []:
-                if txt(b):
-                    doc.add_paragraph(txt(b), style="List Bullet")
+            b.entry(txt(proj.get("name")))
+            for bullet in proj.get("bullets") or []:
+                if txt(bullet):
+                    b.bullet(txt(bullet))
 
     if data.get("education"):
-        doc.add_heading("Education", level=1)
+        b.heading("Education")
         for ed in data["education"]:
             if isinstance(ed, dict):
-                p = doc.add_paragraph()
-                p.add_run(txt(ed.get("degree"))).bold = True
                 line2 = " | ".join(x for x in (txt(ed.get("school")), txt(ed.get("dates"))) if x)
-                if line2:
-                    p.add_run(f"\n{line2}")
-                if txt(ed.get("details")):
-                    p.add_run(f"\n{txt(ed.get('details'))}")
+                more = "".join(f"\n{x}" for x in (line2, txt(ed.get("details"))) if x)
+                b.entry(txt(ed.get("degree")), more)
             elif txt(ed):
-                doc.add_paragraph(txt(ed))
+                b.text(txt(ed))
 
     certs = [txt(c) for c in data.get("certifications") or [] if txt(c)]
     if certs:
-        doc.add_heading("Certifications", level=1)
+        b.heading("Certifications")
         for c in certs:
-            doc.add_paragraph(c, style="List Bullet")
+            b.bullet(c)
 
-    doc.save(MASTER_CV_PATH)
+    b.doc.save(MASTER_CV_PATH)
     LAST_MASTER_NOTES = {"model": model,
                          # contact details are always kept (header copied from your CV), so don't report them
                          "removed": [txt(x) for x in data.get("removed") or [] if txt(x) and not re.search(
@@ -1077,13 +1376,7 @@ CV:
 
 def use_master_as_base_cv() -> bool:
     """Makes master_cv.docx the base CV that tailoring and cover letters start from (old one backed up)."""
-    if not os.path.exists(MASTER_CV_PATH):
-        return False
-    import shutil
-    if os.path.exists(BASE_CV_PATH):
-        shutil.copyfile(BASE_CV_PATH, BASE_CV_BACKUP_PATH)
-    shutil.copyfile(MASTER_CV_PATH, BASE_CV_PATH)
-    return True
+    return use_as_base_cv(MASTER_CV_PATH)
 
 
 def restore_previous_base_cv() -> bool:
@@ -1136,22 +1429,39 @@ RESUME:
     return (titles, model) if titles else None
 
 
+def _tidy(text: str) -> str:
+    """"Acme Inc.." -> "Acme Inc." (keeps "..."), and no double spaces."""
+    text = re.sub(r"(?<!\.)\.\s*\.(?!\.)", ".", text or "")
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def _as_sentence_about_me(intro: str) -> str:
+    """A CV-style line ("Software Engineer with 3 years ...") as a sentence ("I am a Software Engineer with ...")."""
+    intro = (intro or "").strip()
+    if not intro or re.match(r"(?i)(i|i'm|i am|my|as)\b", intro):
+        return intro
+    words = intro.split()
+    # "Experienced analyst ..." -> "experienced analyst"; a title in capitals ("Software Engineer") stays as it is.
+    if len(words) > 1 and words[1][:1].islower() and not re.match(r"[A-Z]{2}", intro):
+        intro = intro[0].lower() + intro[1:]
+    article = "an" if intro[0].lower() in "aeiou" else "a"
+    return f"I am {article} {intro}"
+
+
 def _offline_cover_letter(job_title: str, company: str) -> list[str]:
-    fill = lambda s: (s or "").replace("{title}", job_title).replace("{company}", company)
-    first = (f"I am writing to apply for the {job_title} position at {company}. "
-             + fill(STORY.get("summary_intro", "")).strip())
-    paras = [first.strip()]
-    if STORY.get("about_me_answer"):
-        paras.append(fill(STORY["about_me_answer"]))
-    if STORY.get("why_us_answer"):
-        paras.append(fill(STORY["why_us_answer"]))
-    paras.append(f"I would welcome the opportunity to discuss how I can contribute to {company}. "
-                 "Thank you for your time and consideration.")
-    return [p for p in paras if p.strip()]
+    """Cover letter from your own words in profile.json "story" (used when Gemini isn't available)."""
+    fill = lambda s: (s or "").replace("{title}", job_title).replace("{company}", company).strip()
+    # Your own "about me" answer reads naturally after the opening line; the CV summary is the fallback.
+    about = fill(STORY.get("about_me_answer")) or _as_sentence_about_me(fill(STORY.get("summary_intro")))
+    paras = [f"I am writing to apply for the {job_title} position at {company}. {about}",
+             fill(STORY.get("why_us_answer")),
+             f"I would welcome the opportunity to discuss how I can contribute to {company}. "
+             "Thank you for your time and consideration."]
+    return [_tidy(p) for p in paras if p.strip()]
 
 
 def write_cover_letter(job_title: str, company: str, job_description: str, use_ai: bool = True,
-                       output_dir: str = ".", cv_path: str | None = None) -> str:
+                       output_dir: str | None = None, cv_path: str | None = None) -> str:
     """Writes a tailored cover letter (.docx) from your CV and the job. Gemini when available,
     otherwise a template from profile.json "story". Returns the file path. Never raises on API errors."""
     global LAST_COVER_SOURCE
@@ -1185,9 +1495,8 @@ CV: {cv_text[:5000]}
     if paragraphs is None:
         paragraphs = _offline_cover_letter(job_title, company)
 
-    doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name, style.font.size = "Calibri", Pt(11)
+    # Same page size, margins and fonts as your CV.
+    doc = _CvBuilder(Document(BASE_CV_PATH)).doc if os.path.exists(BASE_CV_PATH) else Document()
     head = doc.add_paragraph()
     run = head.add_run(CANDIDATE_PROFILE.get("full_name", ""))
     run.bold, run.font.size = True, Pt(14)
@@ -1198,17 +1507,17 @@ CV: {cv_text[:5000]}
     doc.add_paragraph(time.strftime("%d %B %Y").lstrip("0"))
     doc.add_paragraph(f"Dear Hiring Team at {company},")
     for p in paragraphs:
-        doc.add_paragraph(p)
+        doc.add_paragraph(_tidy(p))
     doc.add_paragraph("Sincerely,")
     doc.add_paragraph(CANDIDATE_PROFILE.get("full_name", ""))
 
     if cv_path:
         path = cover_letter_path_for(cv_path)
     else:
-        safe = lambda s: "".join(c if c.isalnum() else "_" for c in s)[:25]
-        path = os.path.join(output_dir, f"CoverLetter_{safe(company)}_{safe(job_title)}.docx")
+        path = os.path.join(job_folder(company, job_title, output_dir), f"{_name_for_files()}_Cover_Letter.docx")
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     doc.save(path)
+    docx_to_pdf(path)
     print(f"  [Cover letter] {path} (via {LAST_COVER_SOURCE})")
     return path
 
@@ -1229,7 +1538,7 @@ def _attach_cover_letter(context, cover_path: str) -> bool:
             try:
                 if el.evaluate("e => e.files && e.files.length > 0"):
                     return True
-                el.set_input_files(cover_path)
+                el.set_input_files(_file_to_upload(cover_path, el.get_attribute("accept")))
                 print("  [Cover letter] Uploaded.")
                 return True
             except Exception:
@@ -1252,6 +1561,14 @@ def _attach_cover_letter(context, cover_path: str) -> bool:
             print("  [Cover letter] Pasted into the cover letter box.")
             return True
     return False
+
+
+def _file_to_upload(docx_path: str, accept: str | None) -> str:
+    """The PDF copy when there is one and the field takes PDFs (most do), else the .docx."""
+    pdf, accept = pdf_path_for(docx_path), (accept or "").lower()
+    if os.path.exists(pdf) and (not accept or "pdf" in accept or "*" in accept):
+        return pdf
+    return docx_path
 
 
 def _upload_cv(context, cv_path: str) -> bool:
@@ -1279,6 +1596,7 @@ def _upload_cv(context, cv_path: str) -> bool:
     except Exception:
         pass
     handle = best.element_handle()
+    cv_path = _file_to_upload(cv_path, best.get_attribute("accept"))
     best.set_input_files(cv_path)
     page = best.page
     page.wait_for_timeout(1500)
@@ -1580,7 +1898,7 @@ def _log_application(job_url: str, cv_path: str, outcome: str, answers: list | N
     except (OSError, ValueError):
         entries = []
     entries.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "job_url": job_url,
-                    "cv": os.path.basename(cv_path), "outcome": outcome, "answers": answers or []})
+                    "cv": _short_path(cv_path), "outcome": outcome, "answers": answers or []})
     with open(APPLICATIONS_LOG_FILE, "w") as f:
         json.dump(entries, f, indent=2)
 
